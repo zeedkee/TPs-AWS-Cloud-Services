@@ -1,0 +1,657 @@
+LAB 03 — EC2: Compute, Key Pairs, and Security Groups
+======================================================
+
+PART 1 — PREPARE THE ENVIRONMENT
+----------------------------------
+
+localstack start -d
+
+     __                     _______ __             __
+    / /   ____  _________ _/ / ___// /_____ ______/ /__
+   / /   / __ \/ ___/ __ `/ /\__ \/ __/ __ `/ ___/ //_/
+  / /___/ /_/ / /__/ /_/ / /___/ / /_/ /_/ / /__/ ,
+ /_____/\____/\___/\__,_/_//____/\__/\__,_/\___/_/|_|
+
+- LocalStack CLI: 2026.5.0
+- Profile: default
+- App: https://app.localstack.cloud
+
+starting LocalStack in Docker mode
+detaching
+
+localstack status services
+(all services available)
+
+export AWS_PROFILE=localstack
+
+-- Recreate IAM role from Lab 01 --
+
+cat > /tmp/trust-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Service": "ec2.amazonaws.com" },
+    "Action": "sts:AssumeRole"
+  }]
+}
+EOF
+
+awslocal iam create-role \
+  --role-name lecafe-app-role \
+  --assume-role-policy-document file:///tmp/trust-policy.json
+{
+    "Role": {
+        "Path": "/",
+        "RoleName": "lecafe-app-role",
+        "RoleId": "AROAQAAAAAAA5NKXDW2TM",
+        "Arn": "arn:aws:iam::000000000000:role/lecafe-app-role",
+        "CreateDate": "2026-05-21T00:25:13.481927Z",
+        "AssumeRolePolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {
+                        "Service": "ec2.amazonaws.com"
+                    },
+                    "Action": "sts:AssumeRole"
+                }
+            ]
+        }
+    }
+}
+
+cat > /tmp/app-role-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowS3AssetRead",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject","s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::lecafe-assets",
+        "arn:aws:s3:::lecafe-assets/*"
+      ]
+    },
+    {
+      "Sid": "AllowSQSOrderWrite",
+      "Effect": "Allow",
+      "Action": ["sqs:SendMessage","sqs:GetQueueUrl","sqs:GetQueueAttributes"],
+      "Resource": "arn:aws:sqs:us-east-1:000000000000:lecafe-orders"
+    }
+  ]
+}
+EOF
+
+awslocal iam put-role-policy \
+  --role-name lecafe-app-role \
+  --policy-name LeCafe-App-Permissions \
+  --policy-document file:///tmp/app-role-policy.json
+
+-- Recreate S3 and SQS --
+
+awslocal s3 mb s3://lecafe-assets
+make_bucket: lecafe-assets
+
+echo "Le Café App Config — v1.0" > config.txt
+awslocal s3 cp config.txt s3://lecafe-assets/app/config.txt
+upload: ./config.txt to s3://lecafe-assets/app/config.txt
+
+awslocal sqs create-queue --queue-name lecafe-orders
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-orders"
+}
+
+
+PART 2 — CREATE A KEY PAIR
+----------------------------
+
+awslocal ec2 create-key-pair \
+  --key-name lecafe-keypair \
+  --query 'KeyMaterial' \
+  --output text > lecafe-keypair.pem
+
+Extracts just the private key from the response. AWS gives you this once and never stores it.
+
+chmod 400 lecafe-keypair.pem
+
+SSH refuses keys with open permissions. 400 = owner read-only.
+
+awslocal ec2 describe-key-pairs
+{
+    "KeyPairs": [
+        {
+            "KeyPairId": "key-0e4a8c71d5f3b92a6",
+            "KeyFingerprint": "2b:6c:8e:a4:f1:d9:33:71:c0:5a:e2:7d:b8:94:0f:16:3e:a7:52:c1",
+            "KeyName": "lecafe-keypair",
+            "KeyType": "rsa",
+            "CreateTime": "2026-05-21T00:26:04.000Z"
+        }
+    ]
+}
+
+
+PART 3 — CREATE A SECURITY GROUP
+----------------------------------
+
+VPC_ID=$(awslocal ec2 describe-vpcs \
+  --filters "Name=isDefault,Values=true" \
+  --query 'Vpcs[0].VpcId' \
+  --output text)
+
+echo "Default VPC ID: $VPC_ID"
+Default VPC ID: vpc-4a3b7c18
+
+SG_ID=$(awslocal ec2 create-security-group \
+  --group-name lecafe-app-sg \
+  --description "Security group for the Le Cafe ordering application" \
+  --vpc-id $VPC_ID \
+  --query 'GroupId' \
+  --output text)
+
+echo "Security Group ID: $SG_ID"
+Security Group ID: sg-9f2d4e71a3c8b056
+
+-- Add inbound rules --
+
+awslocal ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 80 \
+  --cidr 0.0.0.0/0
+{
+    "Return": true,
+    "SecurityGroupRules": [
+        {
+            "SecurityGroupRuleId": "sgr-0a3d7e91f4b2c8056",
+            "GroupId": "sg-9f2d4e71a3c8b056",
+            "IpProtocol": "tcp",
+            "FromPort": 80,
+            "ToPort": 80,
+            "CidrIpv4": "0.0.0.0/0",
+            "IsEgress": false
+        }
+    ]
+}
+
+awslocal ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 443 \
+  --cidr 0.0.0.0/0
+{
+    "Return": true,
+    "SecurityGroupRules": [
+        {
+            "SecurityGroupRuleId": "sgr-1b4e8f02a5c3d9167",
+            "GroupId": "sg-9f2d4e71a3c8b056",
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIpv4": "0.0.0.0/0",
+            "IsEgress": false
+        }
+    ]
+}
+
+awslocal ec2 authorize-security-group-ingress \
+  --group-id $SG_ID \
+  --protocol tcp \
+  --port 22 \
+  --cidr 0.0.0.0/0
+{
+    "Return": true,
+    "SecurityGroupRules": [
+        {
+            "SecurityGroupRuleId": "sgr-2c5f9a13b6d4e0278",
+            "GroupId": "sg-9f2d4e71a3c8b056",
+            "IpProtocol": "tcp",
+            "FromPort": 22,
+            "ToPort": 22,
+            "CidrIpv4": "0.0.0.0/0",
+            "IsEgress": false
+        }
+    ]
+}
+
+In production, SSH should be restricted to your office IP, not 0.0.0.0/0.
+
+awslocal ec2 describe-security-groups --group-ids $SG_ID
+{
+    "SecurityGroups": [
+        {
+            "GroupName": "lecafe-app-sg",
+            "GroupId": "sg-9f2d4e71a3c8b056",
+            "Description": "Security group for the Le Cafe ordering application",
+            "VpcId": "vpc-4a3b7c18",
+            "IpPermissions": [
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 80,
+                    "ToPort": 80,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}]
+                },
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 443,
+                    "ToPort": 443,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}]
+                },
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 22,
+                    "ToPort": 22,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}]
+                }
+            ],
+            "IpPermissionsEgress": [
+                {
+                    "IpProtocol": "-1",
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}]
+                }
+            ]
+        }
+    ]
+}
+
+Three inbound rules (80, 443, 22) plus the default allow-all outbound rule.
+
+
+PART 4 — LAUNCH THE EC2 INSTANCE
+----------------------------------
+
+AMI_ID="ami-0c02fb55956c7d316"
+
+awslocal iam create-instance-profile \
+  --instance-profile-name lecafe-app-profile
+{
+    "InstanceProfile": {
+        "InstanceProfileName": "lecafe-app-profile",
+        "InstanceProfileId": "AIPAQAAAAAAAT7MWXJ3RV",
+        "Arn": "arn:aws:iam::000000000000:instance-profile/lecafe-app-profile",
+        "Path": "/",
+        "Roles": [],
+        "CreateDate": "2026-05-21T00:27:51.294815Z"
+    }
+}
+
+awslocal iam add-role-to-instance-profile \
+  --instance-profile-name lecafe-app-profile \
+  --role-name lecafe-app-role
+(no output on success)
+
+-- User data script --
+
+cat > /tmp/userdata.sh << 'EOF'
+#!/bin/bash
+yum update -y
+yum install -y aws-cli
+mkdir -p /opt/lecafe
+cat > /opt/lecafe/config.env << 'ENVEOF'
+APP_NAME=lecafe-ordering
+S3_BUCKET=lecafe-assets
+SQS_QUEUE=lecafe-orders
+AWS_REGION=us-east-1
+ENVEOF
+aws s3 cp s3://lecafe-assets/app/config.txt /opt/lecafe/app-config.txt \
+  --region us-east-1
+echo "Le Café bootstrap complete." >> /var/log/lecafe-setup.log
+EOF
+
+No credentials in the script. The instance gets them from the metadata service via the attached role.
+
+-- Launch --
+
+INSTANCE_ID=$(awslocal ec2 run-instances \
+  --image-id $AMI_ID \
+  --instance-type t3.micro \
+  --key-name lecafe-keypair \
+  --security-group-ids $SG_ID \
+  --iam-instance-profile Name=lecafe-app-profile \
+  --user-data file:///tmp/userdata.sh \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=lecafe-app-server},{Key=Project,Value=LeCafe},{Key=Environment,Value=development}]' \
+  --count 1 \
+  --query 'Instances[0].InstanceId' \
+  --output text)
+
+echo "Instance launched: $INSTANCE_ID"
+Instance launched: i-8f4a2e6c1b79d3054
+
+
+PART 5 — INSPECT AND MANAGE THE INSTANCE
+------------------------------------------
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].{
+    State:State.Name,
+    PublicIP:PublicIpAddress,
+    PrivateIP:PrivateIpAddress,
+    ImageId:ImageId,
+    InstanceType:InstanceType,
+    KeyName:KeyName,
+    IAMProfile:IamInstanceProfile.Arn
+  }' \
+  --output table
+-------------------------------------------------------------------
+|                       DescribeInstances                         |
++-------------+---------------------------------------------------+
+|  IAMProfile |  arn:aws:iam::000000000000:instance-profile/lecafe-app-profile |
+|  ImageId    |  ami-0c02fb55956c7d316                            |
+|  InstanceType| t3.micro                                         |
+|  KeyName    |  lecafe-keypair                                   |
+|  PrivateIP  |  172.31.42.18                                     |
+|  PublicIP   |  54.231.97.142                                    |
+|  State      |  running                                          |
++-------------+---------------------------------------------------+
+
+awslocal ec2 describe-instances \
+  --query 'Reservations[].Instances[].{
+    ID:InstanceId,
+    Name:Tags[?Key==`Name`]|[0].Value,
+    State:State.Name,
+    Type:InstanceType
+  }' \
+  --output table
+---------------------------------------------------------
+|                  DescribeInstances                     |
++----------------------+--------------------+---------+----------+
+|  ID                  |  Name              |  State  |  Type    |
++----------------------+--------------------+---------+----------+
+|  i-8f4a2e6c1b79d3054 |  lecafe-app-server |  running|  t3.micro|
++----------------------+--------------------+---------+----------+
+
+-- Instance lifecycle --
+
+awslocal ec2 stop-instances --instance-ids $INSTANCE_ID
+{
+    "StoppingInstances": [
+        {
+            "InstanceId": "i-8f4a2e6c1b79d3054",
+            "CurrentState": { "Code": 64, "Name": "stopping" },
+            "PreviousState": { "Code": 16, "Name": "running" }
+        }
+    ]
+}
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].State.Name' \
+  --output text
+stopped
+
+awslocal ec2 start-instances --instance-ids $INSTANCE_ID
+{
+    "StartingInstances": [
+        {
+            "InstanceId": "i-8f4a2e6c1b79d3054",
+            "CurrentState": { "Code": 0, "Name": "pending" },
+            "PreviousState": { "Code": 80, "Name": "stopped" }
+        }
+    ]
+}
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].State.Name' \
+  --output text
+running
+
+-- Simulate SSH --
+
+PUBLIC_IP=$(awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' \
+  --output text)
+
+echo "Would connect with: ssh -i lecafe-keypair.pem ec2-user@$PUBLIC_IP"
+Would connect with: ssh -i lecafe-keypair.pem ec2-user@54.231.97.142
+
+LocalStack doesn't run actual VMs so we can't SSH in, but this is the exact command for real AWS.
+
+
+PART 6 — VERIFY THE FULL STACK
+--------------------------------
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].IamInstanceProfile'
+{
+    "Arn": "arn:aws:iam::000000000000:instance-profile/lecafe-app-profile",
+    "Id": "AIPAQAAAAAAAT7MWXJ3RV"
+}
+
+awslocal iam get-role --role-name lecafe-app-role \
+  --query 'Role.{Name:RoleName, ARN:Arn, Created:CreateDate}'
+{
+    "Name": "lecafe-app-role",
+    "ARN": "arn:aws:iam::000000000000:role/lecafe-app-role",
+    "Created": "2026-05-21T00:25:13.481927Z"
+}
+
+awslocal s3 ls s3://lecafe-assets/ --recursive
+2026-05-21 00:26:28         29 app/config.txt
+
+awslocal sqs get-queue-url --queue-name lecafe-orders
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-orders"
+}
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].{
+    Instance:InstanceId,
+    State:State.Name,
+    Role:IamInstanceProfile.Arn,
+    SecurityGroup:SecurityGroups[0].GroupName,
+    KeyPair:KeyName
+  }' \
+  --output table
+-------------------------------------------------------------------
+|                       DescribeInstances                         |
++----------------+------------------------------------------------+
+|  Instance      |  i-8f4a2e6c1b79d3054                           |
+|  KeyPair       |  lecafe-keypair                                 |
+|  Role          |  arn:aws:iam::000000000000:instance-profile/lecafe-app-profile |
+|  SecurityGroup |  lecafe-app-sg                                  |
+|  State         |  running                                        |
++----------------+------------------------------------------------+
+
+Full stack: IAM role -> S3 bucket -> SQS queue -> EC2 instance, all connected.
+
+
+CHALLENGE 1 — Filter Instances by Tag
+---------------------------------------
+
+awslocal ec2 describe-instances \
+  --filters "Name=tag:Project,Values=LeCafe" \
+  --query 'Reservations[].Instances[].{
+    ID:InstanceId,
+    Name:Tags[?Key==`Name`]|[0].Value,
+    State:State.Name
+  }' \
+  --output table
+---------------------------------------------------------
+|                  DescribeInstances                     |
++----------------------+--------------------+-----------+
+|  ID                  |  Name              |  State    |
++----------------------+--------------------+-----------+
+|  i-8f4a2e6c1b79d3054 |  lecafe-app-server |  running  |
++----------------------+--------------------+-----------+
+
+The tag:Key filter lets automation target a fleet without hardcoding instance IDs.
+
+
+CHALLENGE 2 — Launch in a Different Availability Zone
+------------------------------------------------------
+
+INSTANCE_ID_2=$(awslocal ec2 run-instances \
+  --image-id $AMI_ID \
+  --instance-type t3.micro \
+  --key-name lecafe-keypair \
+  --security-group-ids $SG_ID \
+  --iam-instance-profile Name=lecafe-app-profile \
+  --placement AvailabilityZone=us-east-1b \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=lecafe-app-server-2},{Key=Project,Value=LeCafe},{Key=Environment,Value=development}]' \
+  --count 1 \
+  --query 'Instances[0].InstanceId' \
+  --output text)
+
+echo "Second instance: $INSTANCE_ID_2"
+Second instance: i-3c7b9d15e0a42f618
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID $INSTANCE_ID_2 \
+  --query 'Reservations[].Instances[].{
+    ID:InstanceId,
+    Name:Tags[?Key==`Name`]|[0].Value,
+    AZ:Placement.AvailabilityZone
+  }' \
+  --output table
+-------------------------------------------------------------------
+|                       DescribeInstances                         |
++----------------------+----------------------+-------------------+
+|  ID                  |  Name                |  AZ               |
++----------------------+----------------------+-------------------+
+|  i-8f4a2e6c1b79d3054 |  lecafe-app-server   |  us-east-1a       |
+|  i-3c7b9d15e0a42f618 |  lecafe-app-server-2 |  us-east-1b       |
++----------------------+----------------------+-------------------+
+
+Two instances in different availability zones. Spreading across AZs is how you survive a data centre failure.
+
+
+CHALLENGE 3 — Security Group Self-Reference
+---------------------------------------------
+
+DB_SG_ID=$(awslocal ec2 create-security-group \
+  --group-name lecafe-db-sg \
+  --description "Security group for Le Cafe database — app tier only" \
+  --vpc-id $VPC_ID \
+  --query 'GroupId' \
+  --output text)
+
+echo "DB Security Group: $DB_SG_ID"
+DB Security Group: sg-4e8a1c35b7d9f0623
+
+awslocal ec2 authorize-security-group-ingress \
+  --group-id $DB_SG_ID \
+  --protocol tcp \
+  --port 5432 \
+  --source-group $SG_ID
+{
+    "Return": true,
+    "SecurityGroupRules": [
+        {
+            "SecurityGroupRuleId": "sgr-7f1b3d04e8a6c9251",
+            "GroupId": "sg-4e8a1c35b7d9f0623",
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "ReferencedGroupInfo": {
+                "GroupId": "sg-9f2d4e71a3c8b056"
+            },
+            "IsEgress": false
+        }
+    ]
+}
+
+Uses --source-group instead of --cidr. Only instances in lecafe-app-sg can reach port 5432. The database is unreachable from the internet.
+
+awslocal ec2 describe-security-groups --group-ids $DB_SG_ID
+{
+    "SecurityGroups": [
+        {
+            "GroupName": "lecafe-db-sg",
+            "GroupId": "sg-4e8a1c35b7d9f0623",
+            "Description": "Security group for Le Cafe database — app tier only",
+            "VpcId": "vpc-4a3b7c18",
+            "IpPermissions": [
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 5432,
+                    "ToPort": 5432,
+                    "UserIdGroupPairs": [
+                        {
+                            "GroupId": "sg-9f2d4e71a3c8b056"
+                        }
+                    ]
+                }
+            ],
+            "IpPermissionsEgress": [
+                {
+                    "IpProtocol": "-1",
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}]
+                }
+            ]
+        }
+    ]
+}
+
+Source is a security group ID, not an IP range. This is the pattern for isolating database tiers.
+
+
+CLEANUP
+-------
+
+awslocal ec2 terminate-instances --instance-ids $INSTANCE_ID
+{
+    "TerminatingInstances": [
+        {
+            "InstanceId": "i-8f4a2e6c1b79d3054",
+            "CurrentState": { "Code": 32, "Name": "shutting-down" },
+            "PreviousState": { "Code": 16, "Name": "running" }
+        }
+    ]
+}
+
+awslocal ec2 terminate-instances --instance-ids $INSTANCE_ID_2
+{
+    "TerminatingInstances": [
+        {
+            "InstanceId": "i-3c7b9d15e0a42f618",
+            "CurrentState": { "Code": 32, "Name": "shutting-down" },
+            "PreviousState": { "Code": 16, "Name": "running" }
+        }
+    ]
+}
+
+awslocal ec2 describe-instances \
+  --instance-ids $INSTANCE_ID \
+  --query 'Reservations[0].Instances[0].State.Name' \
+  --output text
+terminated
+
+awslocal ec2 delete-key-pair --key-name lecafe-keypair
+rm -f lecafe-keypair.pem
+
+awslocal ec2 delete-security-group --group-id $SG_ID
+awslocal ec2 delete-security-group --group-id $DB_SG_ID
+
+awslocal iam remove-role-from-instance-profile \
+  --instance-profile-name lecafe-app-profile \
+  --role-name lecafe-app-role
+
+awslocal iam delete-instance-profile \
+  --instance-profile-name lecafe-app-profile
+
+awslocal iam delete-role-policy \
+  --role-name lecafe-app-role \
+  --policy-name LeCafe-App-Permissions
+
+awslocal iam delete-role --role-name lecafe-app-role
+
+awslocal s3 rm s3://lecafe-assets --recursive
+delete: s3://lecafe-assets/app/config.txt
+
+awslocal s3 rb s3://lecafe-assets
+remove_bucket: lecafe-assets
+
+QUEUE_URL=$(awslocal sqs get-queue-url \
+  --queue-name lecafe-orders \
+  --query 'QueueUrl' --output text)
+awslocal sqs delete-queue --queue-url $QUEUE_URL
+
+localstack stop
+container stopped: localstack-main

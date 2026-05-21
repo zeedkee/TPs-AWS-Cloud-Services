@@ -1,0 +1,290 @@
+LAB 00 — Discover AWS Locally with LocalStack
+==============================================
+
+PART 1 — INSTALLATION
+---------------------
+
+# Verify Docker
+docker --version
+docker ps
+
+# Install LocalStack CLI (via pipx — Ubuntu 24.04 blocks system-wide pip)
+sudo apt install pipx
+pipx ensurepath
+pipx install localstack
+
+localstack --version
+
+# Install awslocal wrapper
+pipx install awscli-local[ver2]
+
+# Install AWS CLI (required by awslocal)
+pipx install awscli
+
+awslocal --version
+
+
+PART 2 — START LOCALSTACK
+--------------------------
+
+# Set required env variable (new LocalStack versions require account acknowledgment)
+export LOCALSTACK_ACKNOWLEDGE_ACCOUNT_REQUIREMENT=1
+
+# Set auth token (free account required at https://app.localstack.cloud)
+export LOCALSTACK_AUTH_TOKEN="<your-token>"
+
+# Start LocalStack in detached mode
+localstack start -d
+
+# Check services status
+localstack status services
+
+# Verify running container
+docker ps --filter name=localstack
+
+CONTAINER ID   IMAGE                       COMMAND                  CREATED         STATUS                   PORTS                                                                    NAMES
+1860ac1ee1f8   localstack/localstack-pro   "docker-entrypoint.sh"   2 minutes ago   Up 2 minutes (healthy)   127.0.0.1:443->443/tcp, 127.0.0.1:4566->4566/tcp                        localstack-main
+
+# Health check
+curl http://localhost:4566/_localstack/health | python3 -m json.tool
+
+Output confirms services s3, iam, sqs, ec2 all "available".
+
+
+PART 3 — CONFIGURE AWS CLI
+---------------------------
+
+# Create a fake AWS profile for LocalStack
+aws configure --profile localstack
+
+AWS Access Key ID:     test
+AWS Secret Access Key: test
+Default region name:   us-east-1
+Default output format: json
+
+# Set as default for this session
+export AWS_PROFILE=localstack
+
+
+PART 4 — CREATE RESOURCES
+--------------------------
+
+--- S3 Bucket ---
+
+awslocal s3 mb s3://lecafe-menus
+make_bucket: lecafe-menus
+
+awslocal s3 ls
+2026-05-20 23:15:09 lecafe-menus
+
+echo "Espresso: 2.50 | Latte: 3.50 | Croissant: 2.00" > menu.txt
+awslocal s3 cp menu.txt s3://lecafe-menus/menu-paris.txt
+upload: ./menu.txt to s3://lecafe-menus/menu-paris.txt
+
+awslocal s3 ls s3://lecafe-menus/
+2026-05-20 23:15:47         47 menu-paris.txt
+
+awslocal s3 cp s3://lecafe-menus/menu-paris.txt menu-downloaded.txt
+cat menu-downloaded.txt
+Espresso: 2.50 | Latte: 3.50 | Croissant: 2.00
+
+--- IAM User ---
+
+awslocal iam create-user --user-name lecafe-app
+{
+    "User": {
+        "Path": "/",
+        "UserName": "lecafe-app",
+        "UserId": "AIDAQAAAAAAAILCYWATEU",
+        "Arn": "arn:aws:iam::000000000000:user/lecafe-app",
+        "CreateDate": "2026-05-20T22:17:14.321673Z"
+    }
+}
+
+awslocal iam list-users
+(confirms lecafe-app exists)
+
+awslocal iam attach-user-policy \
+  --user-name lecafe-app \
+  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+
+awslocal iam list-attached-user-policies --user-name lecafe-app
+{
+    "AttachedPolicies": [
+        {
+            "PolicyName": "AmazonS3ReadOnlyAccess",
+            "PolicyArn": "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"
+        }
+    ]
+}
+
+--- SQS Queue ---
+
+awslocal sqs create-queue --queue-name lecafe-orders
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-orders"
+}
+
+QUEUE_URL=$(awslocal sqs get-queue-url --queue-name lecafe-orders --query 'QueueUrl' --output text)
+
+awslocal sqs send-message \
+  --queue-url "$QUEUE_URL" \
+  --message-body '{"item": "Latte", "size": "large", "table": 7}'
+{
+    "MD5OfMessageBody": "254323b1cd3f188cfb4ce3a088396471",
+    "MessageId": "f7656784-f392-4bfb-9051-14878460bd22"
+}
+
+awslocal sqs receive-message --queue-url "$QUEUE_URL"
+{
+    "Messages": [
+        {
+            "MessageId": "f7656784-f392-4bfb-9051-14878460bd22",
+            "ReceiptHandle": "...",
+            "Body": "{\"item\": \"Latte\", \"size\": \"large\", \"table\": 7}"
+        }
+    ]
+}
+
+
+PART 5 — INSPECT LOCALSTACK
+----------------------------
+
+curl -s http://localhost:4566/_localstack/swagger | head -20
+(returns SwaggerUI HTML page)
+
+localstack logs
+(shows all API calls: CreateBucket => 200, PutObject => 200, CreateUser => 200, etc.)
+
+
+CHALLENGE 1 — Versioned Bucket
+-------------------------------
+
+awslocal s3api put-bucket-versioning \
+  --bucket lecafe-menus \
+  --versioning-configuration Status=Enabled
+
+awslocal s3api get-bucket-versioning --bucket lecafe-menus
+{ "Status": "Enabled" }
+
+echo "Espresso: 2.50 | Latte: 3.50 | Croissant: 2.00" > menu-v1.txt
+awslocal s3 cp menu-v1.txt s3://lecafe-menus/menu-paris.txt
+
+echo "Espresso: 3.00 | Latte: 4.00 | Croissant: 2.50 | Matcha: 4.50" > menu-v2.txt
+awslocal s3 cp menu-v2.txt s3://lecafe-menus/menu-paris.txt
+
+awslocal s3api list-object-versions --bucket lecafe-menus
+(shows 3 versions: v2 IsLatest=true, v1 IsLatest=false, original with VersionId=null)
+
+awslocal s3api get-object \
+  --bucket lecafe-menus \
+  --key menu-paris.txt \
+  --version-id AZ5He29loJvJUmMIV5VQRubZHuqheEh9 \
+  old-menu.txt
+
+cat old-menu.txt
+Espresso: 2.50 | Latte: 3.50 | Croissant: 2.00
+
+
+CHALLENGE 2 — Dead Letter Queue
+---------------------------------
+
+awslocal sqs create-queue --queue-name lecafe-orders-dlq
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-orders-dlq"
+}
+
+DLQ_ARN=$(awslocal sqs get-queue-attributes \
+  --queue-url $(awslocal sqs get-queue-url --queue-name lecafe-orders-dlq --query 'QueueUrl' --output text) \
+  --attribute-names QueueArn \
+  --query 'Attributes.QueueArn' \
+  --output text)
+
+echo $DLQ_ARN
+arn:aws:sqs:us-east-1:000000000000:lecafe-orders-dlq
+
+QUEUE_URL=$(awslocal sqs get-queue-url --queue-name lecafe-orders --query 'QueueUrl' --output text)
+
+awslocal sqs set-queue-attributes \
+  --queue-url "$QUEUE_URL" \
+  --attributes '{
+    "RedrivePolicy": "{\"deadLetterTargetArn\":\"'"$DLQ_ARN"'\",\"maxReceiveCount\":\"3\"}"
+  }'
+
+awslocal sqs get-queue-attributes \
+  --queue-url "$QUEUE_URL" \
+  --attribute-names RedrivePolicy
+{
+    "Attributes": {
+        "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:000000000000:lecafe-orders-dlq\",\"maxReceiveCount\":\"3\"}"
+    }
+}
+
+# Test: send message then receive 3 times without deleting
+awslocal sqs send-message \
+  --queue-url "$QUEUE_URL" \
+  --message-body '{"item": "Burnt Toast", "table": 13}'
+
+awslocal sqs receive-message --queue-url "$QUEUE_URL"
+awslocal sqs receive-message --queue-url "$QUEUE_URL"
+awslocal sqs receive-message --queue-url "$QUEUE_URL"
+
+# Note: DLQ transfer depends on visibility timeout expiring between receives.
+# With default 30s timeout, messages may not move immediately.
+# Set VisibilityTimeout to 0 for faster testing if needed.
+
+DLQ_URL=$(awslocal sqs get-queue-url --queue-name lecafe-orders-dlq --query 'QueueUrl' --output text)
+awslocal sqs receive-message --queue-url "$DLQ_URL"
+(empty — messages had not yet exceeded maxReceiveCount within timeout window)
+
+
+CHALLENGE 3 — IAM Group
+-------------------------
+
+awslocal iam create-group --group-name cafe-developers
+{
+    "Group": {
+        "GroupName": "cafe-developers",
+        "GroupId": "AGPAQAAAAAAADBXVR5DJP",
+        "Arn": "arn:aws:iam::000000000000:group/cafe-developers",
+        "CreateDate": "2026-05-20T22:28:26.073317Z"
+    }
+}
+
+awslocal iam add-user-to-group \
+  --user-name lecafe-app \
+  --group-name cafe-developers
+
+awslocal iam get-group --group-name cafe-developers
+(confirms lecafe-app is in the group)
+
+awslocal iam attach-group-policy \
+  --group-name cafe-developers \
+  --policy-arn arn:aws:iam::aws:policy/AmazonSQSFullAccess
+
+awslocal iam list-attached-group-policies --group-name cafe-developers
+{
+    "AttachedPolicies": [
+        {
+            "PolicyName": "AmazonSQSFullAccess",
+            "PolicyArn": "arn:aws:iam::aws:policy/AmazonSQSFullAccess"
+        }
+    ]
+}
+
+# Verify user inherits policy through group
+awslocal iam list-attached-user-policies --user-name lecafe-app
+(shows direct policy: AmazonS3ReadOnlyAccess)
+
+awslocal iam list-groups-for-user --user-name lecafe-app
+(shows cafe-developers group, which carries AmazonSQSFullAccess)
+
+
+CLEANUP
+-------
+
+localstack stop
+container stopped: localstack-main
+
+docker ps --filter name=localstack
+(empty — container is gone, all resources destroyed)

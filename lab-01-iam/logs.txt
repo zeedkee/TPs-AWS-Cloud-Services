@@ -1,0 +1,497 @@
+LAB 01 — IAM: Identity and Access Management
+=============================================
+
+PART 1 — CREATE THE USERS
+--------------------------
+
+localstack start -d
+localstack status services
+export AWS_PROFILE=localstack
+
+awslocal iam create-user --user-name alice
+{
+    "User": {
+        "Path": "/",
+        "UserName": "alice",
+        "UserId": "AIDAQAAAAAAAGZWBWTODA",
+        "Arn": "arn:aws:iam::000000000000:user/alice",
+        "CreateDate": "2026-05-20T22:43:49.049152Z"
+    }
+}
+
+awslocal iam create-user --user-name bob
+{
+    "User": {
+        "Path": "/",
+        "UserName": "bob",
+        "UserId": "AIDAQAAAAAAAL7LYUKFO5",
+        "Arn": "arn:aws:iam::000000000000:user/bob",
+        "CreateDate": "2026-05-20T22:43:59.452273Z"
+    }
+}
+
+awslocal iam create-user --user-name charlie
+{
+    "User": {
+        "Path": "/",
+        "UserName": "charlie",
+        "UserId": "AIDAQAAAAAAAKRLOV4EJP",
+        "Arn": "arn:aws:iam::000000000000:user/charlie",
+        "CreateDate": "2026-05-20T22:44:09.713530Z"
+    }
+}
+
+awslocal iam list-users
+(confirms all three users: alice, bob, charlie)
+
+
+PART 2 — CREATE THE GROUPS
+---------------------------
+
+awslocal iam create-group --group-name cafe-developers
+{
+    "Group": {
+        "GroupName": "cafe-developers",
+        "GroupId": "AGPAQAAAAAAAGLKNCRMRH",
+        "Arn": "arn:aws:iam::000000000000:group/cafe-developers"
+    }
+}
+
+awslocal iam create-group --group-name cafe-operations
+{
+    "Group": {
+        "GroupName": "cafe-operations",
+        "GroupId": "AGPAQAAAAAAADJQJNSOEC",
+        "Arn": "arn:aws:iam::000000000000:group/cafe-operations"
+    }
+}
+
+awslocal iam add-user-to-group --user-name alice --group-name cafe-developers
+awslocal iam add-user-to-group --user-name bob   --group-name cafe-developers
+awslocal iam add-user-to-group --user-name charlie --group-name cafe-operations
+(no output on success)
+
+awslocal iam get-group --group-name cafe-developers
+(shows alice and bob under Users)
+
+awslocal iam get-group --group-name cafe-operations
+(shows charlie under Users)
+
+
+PART 3 — WRITE CUSTOM POLICIES
+-------------------------------
+
+-- Developer Policy (S3 read/write on lecafe-assets only) --
+
+cat > /tmp/developer-s3-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowS3BucketListing",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::lecafe-assets"
+    },
+    {
+      "Sid": "AllowS3ObjectOperations",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::lecafe-assets/*"
+    }
+  ]
+}
+EOF
+
+Two statements needed: ListBucket targets the bucket ARN, object operations target objects inside it (/* suffix).
+
+awslocal iam create-policy \
+  --policy-name LeCafe-Developer-S3 \
+  --policy-document file:///tmp/developer-s3-policy.json
+{
+    "Policy": {
+        "PolicyName": "LeCafe-Developer-S3",
+        "Arn": "arn:aws:iam::000000000000:policy/LeCafe-Developer-S3",
+        "DefaultVersionId": "v1",
+        "IsAttachable": true
+    }
+}
+
+-- Operations Policy (EC2 + CloudWatch read-only) --
+
+cat > /tmp/operations-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEC2ReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceStatus",
+        "ec2:DescribeRegions",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeVpcs"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowCloudWatchReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "logs:DescribeLogGroups",
+        "logs:DescribeLogStreams",
+        "logs:GetLogEvents",
+        "logs:FilterLogEvents"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+Resource is "*" because most EC2 Describe actions don't support resource-level ARNs.
+
+awslocal iam create-policy \
+  --policy-name LeCafe-Operations-ReadOnly \
+  --policy-document file:///tmp/operations-policy.json
+{
+    "Policy": {
+        "PolicyName": "LeCafe-Operations-ReadOnly",
+        "Arn": "arn:aws:iam::000000000000:policy/LeCafe-Operations-ReadOnly",
+        "DefaultVersionId": "v1",
+        "IsAttachable": true
+    }
+}
+
+-- Attach Policies to Groups --
+
+awslocal iam attach-group-policy \
+  --group-name cafe-developers \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3
+
+awslocal iam attach-group-policy \
+  --group-name cafe-operations \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Operations-ReadOnly
+
+awslocal iam list-attached-group-policies --group-name cafe-developers
+{
+    "AttachedPolicies": [
+        {
+            "PolicyName": "LeCafe-Developer-S3",
+            "PolicyArn": "arn:aws:iam::000000000000:policy/LeCafe-Developer-S3"
+        }
+    ]
+}
+
+awslocal iam list-attached-group-policies --group-name cafe-operations
+{
+    "AttachedPolicies": [
+        {
+            "PolicyName": "LeCafe-Operations-ReadOnly",
+            "PolicyArn": "arn:aws:iam::000000000000:policy/LeCafe-Operations-ReadOnly"
+        }
+    ]
+}
+
+
+PART 4 — CREATE A SERVICE ROLE
+-------------------------------
+
+The ordering app is a service, not a human. It gets a role instead of a user.
+
+-- Trust Policy (who can assume the role) --
+
+cat > /tmp/trust-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEC2ToAssumeRole",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "ec2.amazonaws.com"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+Principal is unique to trust policies. It says which entity can assume this role.
+
+awslocal iam create-role \
+  --role-name lecafe-app-role \
+  --assume-role-policy-document file:///tmp/trust-policy.json \
+  --description "Role assumed by the Le Cafe ordering application"
+{
+    "Role": {
+        "RoleName": "lecafe-app-role",
+        "Arn": "arn:aws:iam::000000000000:role/lecafe-app-role",
+        "AssumeRolePolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowEC2ToAssumeRole",
+                    "Effect": "Allow",
+                    "Principal": { "Service": "ec2.amazonaws.com" },
+                    "Action": "sts:AssumeRole"
+                }
+            ]
+        }
+    }
+}
+
+-- Permission Policy (what the role can do) --
+
+cat > /tmp/app-role-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowS3AssetRead",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::lecafe-assets",
+        "arn:aws:s3:::lecafe-assets/*"
+      ]
+    },
+    {
+      "Sid": "AllowSQSOrderWrite",
+      "Effect": "Allow",
+      "Action": ["sqs:SendMessage", "sqs:GetQueueUrl", "sqs:GetQueueAttributes"],
+      "Resource": "arn:aws:sqs:us-east-1:000000000000:lecafe-orders"
+    }
+  ]
+}
+EOF
+
+awslocal iam put-role-policy \
+  --role-name lecafe-app-role \
+  --policy-name LeCafe-App-Permissions \
+  --policy-document file:///tmp/app-role-policy.json
+(no output on success — inline policy embedded directly in the role)
+
+-- Simulate Assuming the Role --
+
+awslocal sts assume-role \
+  --role-arn arn:aws:iam::000000000000:role/lecafe-app-role \
+  --role-session-name ordering-app-session
+{
+    "Credentials": {
+        "AccessKeyId": "LSIAQAAAAAAANUU3PT5S",
+        "SecretAccessKey": "DF+5lAm4QVqdNYi6Gnt39roav3nFzDpkPbhxDui4",
+        "SessionToken": "FQoGZXIvYXdzEa9WBeCjisfg7CDSQy9bE=tKASOq...",
+        "Expiration": "2026-05-20T23:49:47.262530Z"
+    },
+    "AssumedRoleUser": {
+        "AssumedRoleId": "AROAQAAAAAAAA2TQX6KF4:ordering-app-session",
+        "Arn": "arn:aws:sts::000000000000:assumed-role/lecafe-app-role/ordering-app-session"
+    }
+}
+
+These are temporary credentials that auto-expire. No keys stored in code.
+
+
+PART 5 — VERIFY PERMISSIONS
+----------------------------
+
+awslocal s3 mb s3://lecafe-assets
+make_bucket: lecafe-assets
+
+awslocal sqs create-queue --queue-name lecafe-orders
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-orders"
+}
+
+awslocal iam get-role --role-name lecafe-app-role
+(shows role config, trust policy, description, MaxSessionDuration 3600)
+
+awslocal iam get-role-policy --role-name lecafe-app-role --policy-name LeCafe-App-Permissions
+(shows the full inline permission policy JSON with S3 and SQS statements)
+
+awslocal iam list-groups-for-user --user-name alice
+(shows alice belongs to cafe-developers)
+
+awslocal iam list-attached-group-policies --group-name cafe-developers
+(shows LeCafe-Developer-S3)
+
+awslocal iam get-policy --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3
+(shows policy metadata, AttachmentCount 1, DefaultVersionId v1)
+
+awslocal iam get-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3 \
+  --version-id v1
+(shows the full JSON with ListBucket and Get/Put/DeleteObject statements)
+
+
+CHALLENGE 1 — Explicit Deny
+-----------------------------
+
+cat > /tmp/deny-delete-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyDeleteObject",
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObject"],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+awslocal iam put-group-policy \
+  --group-name cafe-developers \
+  --policy-name DenyS3Delete \
+  --policy-document file:///tmp/deny-delete-policy.json
+
+awslocal iam get-group-policy \
+  --group-name cafe-developers \
+  --policy-name DenyS3Delete
+{
+    "GroupName": "cafe-developers",
+    "PolicyName": "DenyS3Delete",
+    "PolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "DenyDeleteObject",
+                "Effect": "Deny",
+                "Action": ["s3:DeleteObject"],
+                "Resource": "*"
+            }
+        ]
+    }
+}
+
+In AWS an explicit Deny always overrides any Allow. Even though the developer policy allows DeleteObject, this Deny blocks it.
+
+
+CHALLENGE 2 — Condition Keys
+------------------------------
+
+cat > /tmp/developer-s3-policy-v2.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowS3BucketListing",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::lecafe-assets"
+    },
+    {
+      "Sid": "AllowS3GetAndDelete",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::lecafe-assets/*"
+    },
+    {
+      "Sid": "AllowS3PutOnlyWithDevTag",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::lecafe-assets/*",
+      "Condition": {
+        "StringEquals": {
+          "s3:RequestObjectTag/Environment": "development"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+PutObject now requires the tag Environment=development or the request is denied.
+
+awslocal iam create-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3 \
+  --policy-document file:///tmp/developer-s3-policy-v2.json \
+  --set-as-default
+{
+    "PolicyVersion": {
+        "VersionId": "v2",
+        "IsDefaultVersion": true,
+        "CreateDate": "2026-05-20T22:52:41.963633Z"
+    }
+}
+
+awslocal iam get-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3 \
+  --version-id v2
+(confirms the Condition block is present in the policy)
+
+
+CHALLENGE 3 — Password Policy
+-------------------------------
+
+awslocal iam update-account-password-policy \
+  --minimum-password-length 12 \
+  --require-uppercase-characters \
+  --require-numbers \
+  --require-symbols
+
+awslocal iam get-account-password-policy
+{
+    "PasswordPolicy": {
+        "MinimumPasswordLength": 12,
+        "RequireSymbols": true,
+        "RequireNumbers": true,
+        "RequireUppercaseCharacters": true,
+        "RequireLowercaseCharacters": false,
+        "AllowUsersToChangePassword": false,
+        "ExpirePasswords": false
+    }
+}
+
+
+CLEANUP
+-------
+
+awslocal iam delete-group-policy \
+  --group-name cafe-developers \
+  --policy-name DenyS3Delete
+
+awslocal iam detach-group-policy \
+  --group-name cafe-developers \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3
+
+awslocal iam detach-group-policy \
+  --group-name cafe-operations \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Operations-ReadOnly
+
+awslocal iam remove-user-from-group --user-name alice   --group-name cafe-developers
+awslocal iam remove-user-from-group --user-name bob     --group-name cafe-developers
+awslocal iam remove-user-from-group --user-name charlie --group-name cafe-operations
+
+awslocal iam delete-group --group-name cafe-developers
+awslocal iam delete-group --group-name cafe-operations
+
+awslocal iam delete-user --user-name alice
+awslocal iam delete-user --user-name bob
+awslocal iam delete-user --user-name charlie
+
+awslocal iam delete-role-policy \
+  --role-name lecafe-app-role \
+  --policy-name LeCafe-App-Permissions
+awslocal iam delete-role --role-name lecafe-app-role
+
+awslocal iam delete-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3 \
+  --version-id v1
+awslocal iam delete-policy \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Developer-S3
+awslocal iam delete-policy \
+  --policy-arn arn:aws:iam::000000000000:policy/LeCafe-Operations-ReadOnly
+
+awslocal s3 rb s3://lecafe-assets
+remove_bucket: lecafe-assets
+
+awslocal sqs delete-queue --queue-url $(awslocal sqs get-queue-url --queue-name lecafe-orders --query 'QueueUrl' --output text)
+
+localstack stop
+container stopped: localstack-main
+
+Deletion order matters: detach policies before deleting groups, delete inline policies before deleting roles, delete non-default policy versions before deleting the policy.

@@ -1,0 +1,30 @@
+{
+  "Rules": [
+    {
+      "ID": "DeleteOldAppLogs",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "app-logs/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
+    },
+    {
+      "ID": "ArchiveAndExpireAuditLogs",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "audit-logs/"
+      },
+      "Transitions": [
+        {
+          "Days": 90,
+          "StorageClass": "GLACIER"
+        }
+      ],
+      "Expiration": {
+        "Days": 365
+      }
+    }
+  ]
+}

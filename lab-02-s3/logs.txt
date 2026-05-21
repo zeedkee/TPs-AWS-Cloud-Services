@@ -1,0 +1,384 @@
+LAB 02 — S3: Object Storage and Lifecycle Management
+=====================================================
+
+PART 1 — CREATE AND CONFIGURE THE BUCKETS
+------------------------------------------
+
+localstack start -d
+localstack status services
+export AWS_PROFILE=localstack
+
+awslocal s3 mb s3://lecafe-assets
+make_bucket: lecafe-assets
+
+awslocal s3 mb s3://lecafe-website
+make_bucket: lecafe-website
+
+awslocal s3 mb s3://lecafe-logs
+make_bucket: lecafe-logs
+
+awslocal s3 ls
+2026-05-21 00:04:18 lecafe-assets
+2026-05-21 00:04:48 lecafe-logs
+2026-05-21 00:04:40 lecafe-website
+
+awslocal s3api put-bucket-versioning \
+  --bucket lecafe-assets \
+  --versioning-configuration Status=Enabled
+
+awslocal s3api get-bucket-versioning --bucket lecafe-assets
+{ "Status": "Enabled" }
+
+
+PART 2 — WORK WITH OBJECTS AND VERSIONING
+------------------------------------------
+
+echo "Le Café App Config — version 1" > config.txt
+awslocal s3 cp config.txt s3://lecafe-assets/app/config.txt
+upload: ./config.txt to s3://lecafe-assets/app/config.txt
+
+echo "Le Café App Config — version 2 (updated endpoint)" > config.txt
+awslocal s3 cp config.txt s3://lecafe-assets/app/config.txt
+upload: ./config.txt to s3://lecafe-assets/app/config.txt
+
+awslocal s3api list-object-versions --bucket lecafe-assets
+(two versions shown — latest has IsLatest: true, older has IsLatest: false)
+
+-- Recover older version --
+
+awslocal s3api get-object \
+  --bucket lecafe-assets \
+  --key app/config.txt \
+  --version-id AZ5HpYZnezWjzUGkIOJ3Ekf6zlPdrKNh \
+  recovered-config.txt
+
+cat recovered-config.txt
+Le Café App Config — version 2 (updated endpoint)
+
+Note: I used the latest version ID here by mistake. To recover the OLD version,
+use the version ID with IsLatest: false (AZ5HpYZmVYrv3mnKaHaQT1kPWyJNieMK).
+
+-- Delete Markers --
+
+awslocal s3 rm s3://lecafe-assets/app/config.txt
+delete: s3://lecafe-assets/app/config.txt
+
+awslocal s3 ls s3://lecafe-assets/app/
+(empty — object appears gone)
+
+awslocal s3api list-object-versions --bucket lecafe-assets
+(both versions still exist, plus a DeleteMarkers entry with IsLatest: true)
+Deletion with versioning doesn't remove data — it adds a delete marker that hides the object.
+
+
+PART 3 — BUCKET POLICIES
+--------------------------
+
+-- Recreate the app role from Lab 01 --
+
+cat > /tmp/trust-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEC2ToAssumeRole",
+      "Effect": "Allow",
+      "Principal": { "Service": "ec2.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+awslocal iam create-role \
+  --role-name lecafe-app-role \
+  --assume-role-policy-document file:///tmp/trust-policy.json
+(role created with Arn: arn:aws:iam::000000000000:role/lecafe-app-role)
+
+-- Restrict assets bucket to app role only --
+
+cat > /tmp/assets-bucket-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAppRoleReadAccess",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::000000000000:role/lecafe-app-role"
+      },
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::lecafe-assets",
+        "arn:aws:s3:::lecafe-assets/*"
+      ]
+    },
+    {
+      "Sid": "DenyAllOtherPrincipals",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::000000000000:role/lecafe-app-role"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+awslocal s3api put-bucket-policy \
+  --bucket lecafe-assets \
+  --policy file:///tmp/assets-bucket-policy.json
+
+awslocal s3api get-bucket-policy --bucket lecafe-assets
+(returns the policy JSON confirming both Allow and Deny statements)
+
+-- Make website bucket public --
+
+cat > /tmp/website-bucket-policy.json << 'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicReadForWebsite",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::lecafe-website/*"
+    }
+  ]
+}
+EOF
+
+awslocal s3api put-bucket-policy \
+  --bucket lecafe-website \
+  --policy file:///tmp/website-bucket-policy.json
+
+-- Enable static website hosting --
+
+awslocal s3api put-bucket-website \
+  --bucket lecafe-website \
+  --website-configuration '{
+    "IndexDocument": {"Suffix": "index.html"},
+    "ErrorDocument": {"Key": "error.html"}
+  }'
+
+
+PART 4 — HOST THE STATIC WEBSITE
+----------------------------------
+
+Created three HTML files: index.html, menu.html, error.html
+
+awslocal s3 cp index.html s3://lecafe-website/index.html
+upload: ./index.html to s3://lecafe-website/index.html
+
+awslocal s3 cp menu.html  s3://lecafe-website/menu.html
+upload: ./menu.html to s3://lecafe-website/menu.html
+
+awslocal s3 cp error.html s3://lecafe-website/error.html
+upload: ./error.html to s3://lecafe-website/error.html
+
+curl http://localhost:4566/lecafe-website/index.html
+(returns the full HTML of the homepage — S3 serves it directly, no web server needed)
+
+curl http://localhost:4566/lecafe-website/menu.html
+(returns the menu page HTML with the table of items and prices)
+
+
+PART 5 — LIFECYCLE RULES
+--------------------------
+
+cat > /tmp/logs-lifecycle.json << 'EOF'
+{
+  "Rules": [
+    {
+      "ID": "DeleteOldLogs",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": ""
+      },
+      "Expiration": {
+        "Days": 30
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 7
+      }
+    }
+  ]
+}
+EOF
+
+awslocal s3api put-bucket-lifecycle-configuration \
+  --bucket lecafe-logs \
+  --lifecycle-configuration file:///tmp/logs-lifecycle.json
+
+awslocal s3api get-bucket-lifecycle-configuration --bucket lecafe-logs
+(confirms rule DeleteOldLogs with Expiration Days: 30)
+
+-- Upload sample log files --
+
+for day in 01 02 03; do
+  echo "[2026-03-${day}] INFO: Order received — Latte x2, Croissant x1" \
+    > app-log-${day}.txt
+  awslocal s3 cp app-log-${day}.txt \
+    s3://lecafe-logs/app-logs/2026-03-${day}.log
+done
+upload: ./app-log-01.txt to s3://lecafe-logs/app-logs/2026-03-01.log
+upload: ./app-log-02.txt to s3://lecafe-logs/app-logs/2026-03-02.log
+upload: ./app-log-03.txt to s3://lecafe-logs/app-logs/2026-03-03.log
+
+awslocal s3 ls s3://lecafe-logs/app-logs/
+2026-05-21 00:14:28         61 2026-03-01.log
+2026-05-21 00:14:28         61 2026-03-02.log
+2026-05-21 00:14:29         61 2026-03-03.log
+
+
+CHALLENGE 1 — Transition Rule (Glacier + Expiration)
+-----------------------------------------------------
+
+cat > /tmp/logs-lifecycle-v2.json << 'EOF'
+{
+  "Rules": [
+    {
+      "ID": "DeleteOldAppLogs",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "app-logs/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
+    },
+    {
+      "ID": "ArchiveAndExpireAuditLogs",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "audit-logs/"
+      },
+      "Transitions": [
+        {
+          "Days": 90,
+          "StorageClass": "GLACIER"
+        }
+      ],
+      "Expiration": {
+        "Days": 365
+      }
+    }
+  ]
+}
+EOF
+
+awslocal s3api put-bucket-lifecycle-configuration \
+  --bucket lecafe-logs \
+  --lifecycle-configuration file:///tmp/logs-lifecycle-v2.json
+
+awslocal s3api get-bucket-lifecycle-configuration --bucket lecafe-logs
+(shows two rules: app-logs expire at 30 days, audit-logs transition to GLACIER at 90 days and expire at 365 days)
+
+
+CHALLENGE 2 — Presigned URL
+-----------------------------
+
+awslocal s3api delete-bucket-policy --bucket lecafe-assets
+echo "Le Café App Config — latest" > config.txt
+awslocal s3 cp config.txt s3://lecafe-assets/app/config.txt
+upload: ./config.txt to s3://lecafe-assets/app/config.txt
+
+awslocal s3 presign s3://lecafe-assets/app/config.txt --expires-in 300
+http://localhost:4566/lecafe-assets/app/config.txt?AWSAccessKeyId=test&Signature=7jWZVrkgnzdOEZxyKbwarKbyLhQ%3D&Expires=1779319242
+
+The URL contains: AWSAccessKeyId (who signed it), Signature (proof of authorization), Expires (unix timestamp when it stops working).
+
+curl "http://localhost:4566/lecafe-assets/app/config.txt?AWSAccessKeyId=test&Signature=7jWZVrkgnzdOEZxyKbwarKbyLhQ%3D&Expires=1779319242"
+
+Note: the URL must be quoted in the shell, otherwise the & characters spawn background jobs
+instead of being part of the URL. Without quotes the curl failed with AccessDenied.
+
+
+CHALLENGE 3 — Cross-Bucket Replication Script
+-----------------------------------------------
+
+awslocal s3 mb s3://lecafe-assets-backup
+make_bucket: lecafe-assets-backup
+
+cat > /tmp/replicate.sh << 'SCRIPT'
+#!/bin/bash
+SOURCE="lecafe-assets"
+DEST="lecafe-assets-backup"
+
+KEYS=$(awslocal s3api list-objects-v2 \
+  --bucket "$SOURCE" \
+  --query 'Contents[].Key' \
+  --output text 2>/dev/null)
+
+if [ -z "$KEYS" ] || [ "$KEYS" = "None" ]; then
+  echo "No objects found in $SOURCE"
+  exit 0
+fi
+
+for key in $KEYS; do
+  echo "Copying $key ..."
+  awslocal s3 cp "s3://$SOURCE/$key" "s3://$DEST/$key"
+done
+
+echo "Replication complete."
+SCRIPT
+
+chmod +x /tmp/replicate.sh
+bash /tmp/replicate.sh
+Copying app/config.txt ...
+copy: s3://lecafe-assets/app/config.txt to s3://lecafe-assets-backup/app/config.txt
+Replication complete.
+
+awslocal s3 ls s3://lecafe-assets-backup --recursive
+2026-05-21 00:17:58         31 app/config.txt
+
+
+CLEANUP
+-------
+
+-- Clean versioned bucket (all versions + delete markers) --
+
+awslocal s3api list-object-versions --bucket lecafe-assets \
+  --query 'Versions[].{Key:Key,VersionId:VersionId}' \
+  --output text | while read key version; do
+    awslocal s3api delete-object \
+      --bucket lecafe-assets \
+      --key "$key" \
+      --version-id "$version"
+  done
+(deleted 3 versions)
+
+awslocal s3api list-object-versions --bucket lecafe-assets \
+  --query 'DeleteMarkers[].{Key:Key,VersionId:VersionId}' \
+  --output text | while read key version; do
+    awslocal s3api delete-object \
+      --bucket lecafe-assets \
+      --key "$key" \
+      --version-id "$version"
+  done
+(deleted 1 delete marker)
+
+awslocal s3 rm s3://lecafe-website --recursive
+awslocal s3 rm s3://lecafe-logs --recursive
+awslocal s3 rm s3://lecafe-assets-backup --recursive
+
+awslocal s3 rb s3://lecafe-assets
+remove_bucket: lecafe-assets
+
+awslocal s3 rb s3://lecafe-website
+remove_bucket: lecafe-website
+
+awslocal s3 rb s3://lecafe-logs
+remove_bucket: lecafe-logs
+
+awslocal s3 rb s3://lecafe-assets-backup
+remove_bucket: lecafe-assets-backup
+
+awslocal iam delete-role --role-name lecafe-app-role
+
+localstack stop
+container stopped: localstack-main

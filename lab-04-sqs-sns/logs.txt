@@ -1,0 +1,614 @@
+LAB 04 — SQS & SNS: Messaging and Event-Driven Architecture
+=============================================================
+
+PART 1 — DEEP DIVE INTO SQS
+-----------------------------
+
+localstack start -d
+
+     __                     _______ __             __
+    / /   ____  _________ _/ / ___// /_____ ______/ /__
+   / /   / __ \/ ___/ __ `/ /\__ \/ __/ __ `/ ___/ //_/
+  / /___/ /_/ / /__/ /_/ / /___/ / /_/ /_/ / /__/ ,
+ /_____/\____/\___/\__,_/_//____/\__/\__,_/\___/_/|_|
+
+- LocalStack CLI: 2026.5.0
+- Profile: default
+- App: https://app.localstack.cloud
+
+starting LocalStack in Docker mode
+detaching
+
+localstack status services
+(all services available)
+
+export AWS_PROFILE=localstack
+
+-- Create kitchen orders queue (standard) --
+
+awslocal sqs create-queue \
+  --queue-name lecafe-kitchen-orders \
+  --attributes '{
+    "VisibilityTimeout": "30",
+    "MessageRetentionPeriod": "86400",
+    "ReceiveMessageWaitTimeSeconds": "20"
+  }'
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders"
+}
+
+VisibilityTimeout: how long a message is hidden after being read (gives consumer time to process).
+MessageRetentionPeriod: 86400 seconds = 24 hours before unprocessed messages are discarded.
+ReceiveMessageWaitTimeSeconds: 20 enables long polling, reducing API costs on quiet queues.
+
+KITCHEN_QUEUE_URL=$(awslocal sqs get-queue-url \
+  --queue-name lecafe-kitchen-orders \
+  --query 'QueueUrl' \
+  --output text)
+
+echo "Kitchen queue URL: $KITCHEN_QUEUE_URL"
+Kitchen queue URL: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders
+
+-- Create Dead Letter Queue --
+
+awslocal sqs create-queue \
+  --queue-name lecafe-kitchen-orders-dlq
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-dlq"
+}
+
+DLQ_URL=$(awslocal sqs get-queue-url \
+  --queue-name lecafe-kitchen-orders-dlq \
+  --query 'QueueUrl' \
+  --output text)
+
+DLQ_ARN=$(awslocal sqs get-queue-attributes \
+  --queue-url $DLQ_URL \
+  --attribute-names QueueArn \
+  --query 'Attributes.QueueArn' \
+  --output text)
+
+echo "DLQ ARN: $DLQ_ARN"
+DLQ ARN: arn:aws:sqs:us-east-1:000000000000:lecafe-kitchen-orders-dlq
+
+awslocal sqs set-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attributes "{
+    \"RedrivePolicy\": \"{\\\"deadLetterTargetArn\\\":\\\"$DLQ_ARN\\\",\\\"maxReceiveCount\\\":\\\"3\\\"}\"
+  }"
+
+Messages that fail processing 3 times get moved to the DLQ automatically.
+
+-- Send messages to the queue --
+
+awslocal sqs send-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --message-body '{
+    "orderId": "ORD-001",
+    "table": 4,
+    "items": [
+      {"product": "Flat White", "quantity": 1, "price": 3.50},
+      {"product": "Croissant",  "quantity": 2, "price": 2.00}
+    ],
+    "totalAmount": 7.50,
+    "timestamp": "2026-03-30T09:15:00Z"
+  }' \
+  --message-attributes '{
+    "OrderType": {
+      "DataType": "String",
+      "StringValue": "dine-in"
+    },
+    "Priority": {
+      "DataType": "String",
+      "StringValue": "normal"
+    }
+  }'
+{
+    "MD5OfMessageBody": "a3c7e9f214b8d5610c4e2fa7b389d146",
+    "MD5OfMessageAttributes": "e1d4a8c35f7b29063d1e0ca84f6b5927",
+    "MessageId": "d4e91a73-8f26-4b5c-a0d3-7c9e15f8b642"
+}
+
+awslocal sqs send-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --message-body '{"orderId":"ORD-002","table":7,"items":[{"product":"Espresso","quantity":2,"price":2.50}],"totalAmount":5.00,"timestamp":"2026-03-30T09:16:00Z"}' \
+  --message-attributes '{"OrderType":{"DataType":"String","StringValue":"dine-in"},"Priority":{"DataType":"String","StringValue":"normal"}}'
+{
+    "MD5OfMessageBody": "b7f2c4d891e3a05764d8f1cb392e7a50",
+    "MD5OfMessageAttributes": "e1d4a8c35f7b29063d1e0ca84f6b5927",
+    "MessageId": "91a3bf54-2c78-4d60-b1e9-5f4a8d073c26"
+}
+
+awslocal sqs send-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --message-body '{"orderId":"ORD-003","table":1,"items":[{"product":"Cold Brew","quantity":4,"price":4.00},{"product":"Pain au Chocolat","quantity":4,"price":2.50}],"totalAmount":26.00,"timestamp":"2026-03-30T09:17:00Z"}' \
+  --message-attributes '{"OrderType":{"DataType":"String","StringValue":"dine-in"},"Priority":{"DataType":"String","StringValue":"high"}}'
+{
+    "MD5OfMessageBody": "c8d3e5f902a4b16875e9f2da483c7b61",
+    "MD5OfMessageAttributes": "f2e5b9d46a8c31074e2f1db95a7c6038",
+    "MessageId": "e5b24c87-3d91-4a6f-c2e0-8a7f19d45b03"
+}
+
+awslocal sqs get-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessages \
+  --query 'Attributes.ApproximateNumberOfMessages' \
+  --output text
+3
+
+-- Receive and process a message (consumer simulation) --
+
+MESSAGE=$(awslocal sqs receive-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --max-number-of-messages 1 \
+  --message-attribute-names All \
+  --wait-time-seconds 5)
+
+echo $MESSAGE | python3 -m json.tool
+{
+    "Messages": [
+        {
+            "MessageId": "d4e91a73-8f26-4b5c-a0d3-7c9e15f8b642",
+            "ReceiptHandle": "NzRhMjFlOWMtM2Y4Ni00YjVjLWEwZDMtN2M5ZTE1ZjhiNjQyIGFybjphd3M6c3FzOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6bGVjYWZlLWtpdGNoZW4tb3JkZXJzIGQ0ZTkxYTczLThmMjYtNGI1Yy1hMGQzLTdjOWUxNWY4YjY0MiAxNzc5MzIwMTgzLjQ1",
+            "MD5OfBody": "a3c7e9f214b8d5610c4e2fa7b389d146",
+            "Body": "{\n    \"orderId\": \"ORD-001\",\n    \"table\": 4,\n    \"items\": [\n      {\"product\": \"Flat White\", \"quantity\": 1, \"price\": 3.50},\n      {\"product\": \"Croissant\",  \"quantity\": 2, \"price\": 2.00}\n    ],\n    \"totalAmount\": 7.50,\n    \"timestamp\": \"2026-03-30T09:15:00Z\"\n  }",
+            "MD5OfMessageAttributes": "e1d4a8c35f7b29063d1e0ca84f6b5927",
+            "MessageAttributes": {
+                "OrderType": {
+                    "StringValue": "dine-in",
+                    "DataType": "String"
+                },
+                "Priority": {
+                    "StringValue": "normal",
+                    "DataType": "String"
+                }
+            }
+        }
+    ]
+}
+
+The ReceiptHandle is your proof-of-claim on this message. You need it to delete the message after processing.
+
+RECEIPT_HANDLE=$(echo $MESSAGE | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+print(data['Messages'][0]['ReceiptHandle'])
+")
+
+awslocal sqs delete-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --receipt-handle "$RECEIPT_HANDLE"
+
+awslocal sqs get-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessages \
+  --query 'Attributes.ApproximateNumberOfMessages' \
+  --output text
+2
+
+One message processed and deleted. Two remaining.
+
+-- Create FIFO queue for payments --
+
+awslocal sqs create-queue \
+  --queue-name lecafe-payments.fifo \
+  --attributes '{
+    "FifoQueue": "true",
+    "ContentBasedDeduplication": "true",
+    "VisibilityTimeout": "60"
+  }'
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-payments.fifo"
+}
+
+FIFO guarantees strict ordering and exactly-once processing.
+ContentBasedDeduplication hashes the body to prevent duplicate sends within 5 minutes.
+
+PAYMENTS_QUEUE_URL=$(awslocal sqs get-queue-url \
+  --queue-name lecafe-payments.fifo \
+  --query 'QueueUrl' \
+  --output text)
+
+awslocal sqs send-message \
+  --queue-url $PAYMENTS_QUEUE_URL \
+  --message-body '{
+    "paymentId": "PAY-001",
+    "orderId":   "ORD-003",
+    "amount":    26.00,
+    "currency":  "EUR",
+    "method":    "card",
+    "status":    "authorised"
+  }' \
+  --message-group-id "table-1"
+{
+    "MD5OfMessageBody": "d9a4f6b823c1e70958b3d2fa714c8e05",
+    "MessageId": "a2c84f19-7e35-4b60-d1a3-9f8c26b70e54",
+    "SequenceNumber": "18873642494038912768"
+}
+
+MessageGroupId is required for FIFO. All messages with the same group ID are processed in strict order.
+
+
+PART 2 — EXPLORE SNS AND PUB/SUB
+-----------------------------------
+
+-- Create the SNS topic --
+
+TOPIC_ARN=$(awslocal sns create-topic \
+  --name lecafe-orders-topic \
+  --query 'TopicArn' \
+  --output text)
+
+echo "Topic ARN: $TOPIC_ARN"
+Topic ARN: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic
+
+-- Create downstream SQS queues --
+
+awslocal sqs create-queue --queue-name lecafe-inventory-updates
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-inventory-updates"
+}
+
+awslocal sqs create-queue --queue-name lecafe-loyalty-points
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-loyalty-points"
+}
+
+awslocal sqs create-queue --queue-name lecafe-manager-alerts
+{
+    "QueueUrl": "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-manager-alerts"
+}
+
+INVENTORY_QUEUE_URL=$(awslocal sqs get-queue-url --queue-name lecafe-inventory-updates --query 'QueueUrl' --output text)
+LOYALTY_QUEUE_URL=$(awslocal sqs get-queue-url    --queue-name lecafe-loyalty-points    --query 'QueueUrl' --output text)
+MANAGER_QUEUE_URL=$(awslocal sqs get-queue-url    --queue-name lecafe-manager-alerts    --query 'QueueUrl' --output text)
+
+INVENTORY_ARN=$(awslocal sqs get-queue-attributes --queue-url $INVENTORY_QUEUE_URL --attribute-names QueueArn --query 'Attributes.QueueArn' --output text)
+LOYALTY_ARN=$(awslocal sqs get-queue-attributes   --queue-url $LOYALTY_QUEUE_URL   --attribute-names QueueArn --query 'Attributes.QueueArn' --output text)
+MANAGER_ARN=$(awslocal sqs get-queue-attributes   --queue-url $MANAGER_QUEUE_URL   --attribute-names QueueArn --query 'Attributes.QueueArn' --output text)
+
+echo "Inventory ARN : $INVENTORY_ARN"
+Inventory ARN : arn:aws:sqs:us-east-1:000000000000:lecafe-inventory-updates
+echo "Loyalty ARN   : $LOYALTY_ARN"
+Loyalty ARN   : arn:aws:sqs:us-east-1:000000000000:lecafe-loyalty-points
+echo "Manager ARN   : $MANAGER_ARN"
+Manager ARN   : arn:aws:sqs:us-east-1:000000000000:lecafe-manager-alerts
+
+-- Grant SNS permission to write to the SQS queues --
+
+apply_sns_policy() {
+  local QUEUE_URL=$1
+  local QUEUE_ARN=$2
+
+  awslocal sqs set-queue-attributes \
+    --queue-url "$QUEUE_URL" \
+    --attributes "{
+      \"Policy\": \"{
+        \\\"Version\\\": \\\"2012-10-17\\\",
+        \\\"Statement\\\": [{
+          \\\"Sid\\\": \\\"AllowSNSPublish\\\",
+          \\\"Effect\\\": \\\"Allow\\\",
+          \\\"Principal\\\": {\\\"Service\\\": \\\"sns.amazonaws.com\\\"},
+          \\\"Action\\\": \\\"sqs:SendMessage\\\",
+          \\\"Resource\\\": \\\"$QUEUE_ARN\\\",
+          \\\"Condition\\\": {
+            \\\"ArnEquals\\\": {
+              \\\"aws:SourceArn\\\": \\\"$TOPIC_ARN\\\"
+            }
+          }
+        }]
+      }\"
+    }"
+}
+
+apply_sns_policy "$INVENTORY_QUEUE_URL" "$INVENTORY_ARN"
+apply_sns_policy "$LOYALTY_QUEUE_URL"   "$LOYALTY_ARN"
+apply_sns_policy "$MANAGER_QUEUE_URL"   "$MANAGER_ARN"
+
+The ArnEquals condition ensures only our specific topic can write to these queues, not any arbitrary SNS topic.
+
+-- Subscribe SQS queues to the SNS topic --
+
+awslocal sns subscribe \
+  --topic-arn $TOPIC_ARN \
+  --protocol sqs \
+  --notification-endpoint $INVENTORY_ARN
+{
+    "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:b4e72a19-3d85-4f60-a1c9-8e7f25d30b46"
+}
+
+awslocal sns subscribe \
+  --topic-arn $TOPIC_ARN \
+  --protocol sqs \
+  --notification-endpoint $LOYALTY_ARN
+{
+    "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:c5f83b20-4e96-5a71-b2d0-9f8a36e41c57"
+}
+
+awslocal sns subscribe \
+  --topic-arn $TOPIC_ARN \
+  --protocol sqs \
+  --notification-endpoint $MANAGER_ARN
+{
+    "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:d6a94c31-5fa7-6b82-c3e1-0a9b47f52d68"
+}
+
+awslocal sns list-subscriptions-by-topic --topic-arn $TOPIC_ARN
+{
+    "Subscriptions": [
+        {
+            "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:b4e72a19-3d85-4f60-a1c9-8e7f25d30b46",
+            "Owner": "000000000000",
+            "Protocol": "sqs",
+            "Endpoint": "arn:aws:sqs:us-east-1:000000000000:lecafe-inventory-updates",
+            "TopicArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic"
+        },
+        {
+            "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:c5f83b20-4e96-5a71-b2d0-9f8a36e41c57",
+            "Owner": "000000000000",
+            "Protocol": "sqs",
+            "Endpoint": "arn:aws:sqs:us-east-1:000000000000:lecafe-loyalty-points",
+            "TopicArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic"
+        },
+        {
+            "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:d6a94c31-5fa7-6b82-c3e1-0a9b47f52d68",
+            "Owner": "000000000000",
+            "Protocol": "sqs",
+            "Endpoint": "arn:aws:sqs:us-east-1:000000000000:lecafe-manager-alerts",
+            "TopicArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic"
+        }
+    ]
+}
+
+All three subscriptions confirmed. SQS subscriptions auto-confirm (no manual confirmation needed).
+
+-- Apply filter on manager subscription --
+
+MANAGER_SUB_ARN=$(awslocal sns list-subscriptions-by-topic \
+  --topic-arn $TOPIC_ARN \
+  --query "Subscriptions[?Endpoint=='$MANAGER_ARN'].SubscriptionArn" \
+  --output text)
+
+echo "Manager subscription ARN: $MANAGER_SUB_ARN"
+Manager subscription ARN: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:d6a94c31-5fa7-6b82-c3e1-0a9b47f52d68
+
+awslocal sns set-subscription-attributes \
+  --subscription-arn $MANAGER_SUB_ARN \
+  --attribute-name FilterPolicy \
+  --attribute-value '{"Priority": ["high"]}'
+
+Manager queue will now only receive messages where Priority attribute equals "high".
+
+
+PART 3 — TEST THE FAN-OUT PIPELINE
+-------------------------------------
+
+-- Publish high-priority order (should reach ALL three queues) --
+
+awslocal sns publish \
+  --topic-arn $TOPIC_ARN \
+  --message '{
+    "orderId":     "ORD-100",
+    "table":       12,
+    "items": [
+      {"product": "Cold Brew",        "quantity": 6, "price": 4.00},
+      {"product": "Pain au Chocolat", "quantity": 6, "price": 2.50}
+    ],
+    "totalAmount": 39.00,
+    "timestamp":   "2026-03-30T10:00:00Z"
+  }' \
+  --message-attributes '{
+    "Priority": {"DataType": "String", "StringValue": "high"},
+    "OrderType": {"DataType": "String", "StringValue": "dine-in"}
+  }' \
+  --subject "New Le Cafe Order"
+{
+    "MessageId": "f7a05d48-1b93-4c72-e4f2-3d8a59c61e07"
+}
+
+-- Publish normal-priority order (should reach inventory and loyalty, NOT manager) --
+
+awslocal sns publish \
+  --topic-arn $TOPIC_ARN \
+  --message '{
+    "orderId":     "ORD-101",
+    "table":       3,
+    "items": [
+      {"product": "Espresso", "quantity": 1, "price": 2.50}
+    ],
+    "totalAmount": 2.50,
+    "timestamp":   "2026-03-30T10:01:00Z"
+  }' \
+  --message-attributes '{
+    "Priority": {"DataType": "String", "StringValue": "normal"},
+    "OrderType": {"DataType": "String", "StringValue": "dine-in"}
+  }' \
+  --subject "New Le Cafe Order"
+{
+    "MessageId": "a8b16e59-2ca4-5d83-f5a3-4e9b60d72f18"
+}
+
+-- Verify fan-out results --
+
+echo "=== Inventory queue (should have 2 messages) ==="
+awslocal sqs get-queue-attributes \
+  --queue-url $INVENTORY_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessages \
+  --query 'Attributes.ApproximateNumberOfMessages' \
+  --output text
+2
+
+echo "=== Loyalty queue (should have 2 messages) ==="
+awslocal sqs get-queue-attributes \
+  --queue-url $LOYALTY_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessages \
+  --query 'Attributes.ApproximateNumberOfMessages' \
+  --output text
+2
+
+echo "=== Manager queue (should have 1 message — high priority only) ==="
+awslocal sqs get-queue-attributes \
+  --queue-url $MANAGER_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessages \
+  --query 'Attributes.ApproximateNumberOfMessages' \
+  --output text
+1
+
+Fan-out working correctly. Inventory and loyalty got both orders. Manager only got the high-priority one.
+
+-- Read manager queue to inspect SNS envelope --
+
+awslocal sqs receive-message \
+  --queue-url $MANAGER_QUEUE_URL \
+  --max-number-of-messages 1 | python3 -m json.tool
+{
+    "Messages": [
+        {
+            "MessageId": "c3d27f80-4eb5-6a94-a7b4-5f0c71e83d29",
+            "ReceiptHandle": "YWI4MGYxZmQtYzI2OC00N2E5LTkzZGEtMDUyNTQ2MzE1MDU0IGFybjphd3M6c3FzOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6bGVjYWZlLW1hbmFnZXItYWxlcnRzIGMzZDI3ZjgwLTRlYjUtNmE5NC1hN2I0LTVmMGM3MWU4M2QyOSAxNzc5MzIw",
+            "MD5OfBody": "e5f48a91b7c3d20689a4f1eb305d6c72",
+            "Body": "{\"Type\": \"Notification\", \"MessageId\": \"f7a05d48-1b93-4c72-e4f2-3d8a59c61e07\", \"TopicArn\": \"arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic\", \"Subject\": \"New Le Cafe Order\", \"Message\": \"{\\n    \\\"orderId\\\":     \\\"ORD-100\\\",\\n    \\\"table\\\":       12,\\n    \\\"items\\\": [\\n      {\\\"product\\\": \\\"Cold Brew\\\",        \\\"quantity\\\": 6, \\\"price\\\": 4.00},\\n      {\\\"product\\\": \\\"Pain au Chocolat\\\", \\\"quantity\\\": 6, \\\"price\\\": 2.50}\\n    ],\\n    \\\"totalAmount\\\": 39.00,\\n    \\\"timestamp\\\":   \\\"2026-03-30T10:00:00Z\\\"\\n  }\", \"Timestamp\": \"2026-05-21T00:42:18.347Z\", \"UnsubscribeURL\": \"http://localhost:4566/?Action=Unsubscribe&SubscriptionArn=arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:d6a94c31-5fa7-6b82-c3e1-0a9b47f52d68\"}"
+        }
+    ]
+}
+
+The Body is NOT your raw JSON. SNS wraps it in an envelope with Type, TopicArn, Subject, Message (your actual payload as a string), and Timestamp. Consumer code must parse this envelope first, then parse the inner Message.
+
+
+CHALLENGE 1 — Batch Operations
+---------------------------------
+
+awslocal sqs send-message-batch \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --entries '[
+    {
+      "Id": "batch-msg-1",
+      "MessageBody": "{\"orderId\":\"ORD-010\",\"table\":5,\"items\":[{\"product\":\"Latte\",\"quantity\":1,\"price\":3.50}],\"totalAmount\":3.50}"
+    },
+    {
+      "Id": "batch-msg-2",
+      "MessageBody": "{\"orderId\":\"ORD-011\",\"table\":9,\"items\":[{\"product\":\"Cappuccino\",\"quantity\":2,\"price\":3.00}],\"totalAmount\":6.00}"
+    },
+    {
+      "Id": "batch-msg-3",
+      "MessageBody": "{\"orderId\":\"ORD-012\",\"table\":2,\"items\":[{\"product\":\"Espresso\",\"quantity\":1,\"price\":2.50},{\"product\":\"Croissant\",\"quantity\":1,\"price\":2.00}],\"totalAmount\":4.50}"
+    }
+  ]'
+{
+    "Successful": [
+        {
+            "Id": "batch-msg-1",
+            "MessageId": "b1c92d04-6fa8-4e73-a5b1-7d0e38f94c25",
+            "MD5OfMessageBody": "a4d7e1f325b8c69041f3e2ab587d0c93"
+        },
+        {
+            "Id": "batch-msg-2",
+            "MessageId": "c2d03e15-7ab9-5f84-b6c2-8e1f49a05d36",
+            "MD5OfMessageBody": "b5e8f2a436c9d70152a4f3bc698e1da4"
+        },
+        {
+            "Id": "batch-msg-3",
+            "MessageId": "d3e14f26-8bc0-6a95-c7d3-9f2a50b16e47",
+            "MD5OfMessageBody": "c6f9a3b547d0e81263b5a4cd709f2eb5"
+        }
+    ],
+    "Failed": []
+}
+
+All three sent in one API call. Each entry needs a unique Id for matching results. Failed array is empty so all succeeded.
+
+
+CHALLENGE 2 — Message Visibility Extension
+--------------------------------------------
+
+awslocal sqs get-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessagesNotVisible \
+  --query 'Attributes.ApproximateNumberOfMessagesNotVisible' \
+  --output text
+0
+
+MESSAGE2=$(awslocal sqs receive-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --max-number-of-messages 1)
+
+RECEIPT2=$(echo $MESSAGE2 | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+print(data['Messages'][0]['ReceiptHandle'])
+")
+
+awslocal sqs get-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attribute-names ApproximateNumberOfMessagesNotVisible \
+  --query 'Attributes.ApproximateNumberOfMessagesNotVisible' \
+  --output text
+1
+
+Message is now invisible (being processed). Extend the visibility timeout by 60 more seconds:
+
+awslocal sqs change-message-visibility \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --receipt-handle "$RECEIPT2" \
+  --visibility-timeout 60
+
+This gives the slow consumer more time before the message becomes visible to other consumers again.
+
+awslocal sqs delete-message \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --receipt-handle "$RECEIPT2"
+
+
+CHALLENGE 3 — SNS Email Subscription
+---------------------------------------
+
+awslocal sns subscribe \
+  --topic-arn $TOPIC_ARN \
+  --protocol email \
+  --notification-endpoint manager@lecafe.example.com
+{
+    "SubscriptionArn": "arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:e7b05d42-6ca8-7c93-d4f2-1a0c82e63f79"
+}
+
+LocalStack auto-confirms the subscription. In real AWS, a confirmation email would be sent to manager@lecafe.example.com containing a confirmation URL with a token. The subscription stays in "PendingConfirmation" until the recipient clicks the link or you call confirm-subscription with the token programmatically.
+
+awslocal sns list-subscriptions-by-topic --topic-arn $TOPIC_ARN
+(now shows 4 subscriptions: 3 sqs + 1 email)
+
+
+CLEANUP
+-------
+
+awslocal sns list-subscriptions-by-topic \
+  --topic-arn $TOPIC_ARN \
+  --query 'Subscriptions[].SubscriptionArn' \
+  --output text | tr '\t' '\n' | while read SUB_ARN; do
+    awslocal sns unsubscribe --subscription-arn "$SUB_ARN"
+    echo "Unsubscribed: $SUB_ARN"
+  done
+Unsubscribed: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:b4e72a19-3d85-4f60-a1c9-8e7f25d30b46
+Unsubscribed: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:c5f83b20-4e96-5a71-b2d0-9f8a36e41c57
+Unsubscribed: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:d6a94c31-5fa7-6b82-c3e1-0a9b47f52d68
+Unsubscribed: arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic:e7b05d42-6ca8-7c93-d4f2-1a0c82e63f79
+
+awslocal sns delete-topic --topic-arn $TOPIC_ARN
+
+for QUEUE_URL in \
+  $KITCHEN_QUEUE_URL \
+  $DLQ_URL \
+  $PAYMENTS_QUEUE_URL \
+  $INVENTORY_QUEUE_URL \
+  $LOYALTY_QUEUE_URL \
+  $MANAGER_QUEUE_URL; do
+    awslocal sqs delete-queue --queue-url "$QUEUE_URL"
+    echo "Deleted queue: $QUEUE_URL"
+  done
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-dlq
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-payments.fifo
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-inventory-updates
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-loyalty-points
+Deleted queue: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-manager-alerts
+
+localstack stop
+container stopped: localstack-main

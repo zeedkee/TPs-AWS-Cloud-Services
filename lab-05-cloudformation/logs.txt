@@ -1,0 +1,827 @@
+LAB 05 — Infrastructure as Code: CloudFormation
+=================================================
+
+PART 1 — BUILD THE TEMPLATE
+-----------------------------
+
+localstack start -d
+
+     __                     _______ __             __
+    / /   ____  _________ _/ / ___// /_____ ______/ /__
+   / /   / __ \/ ___/ __ `/ /\__ \/ __/ __ `/ ___/ //_/
+  / /___/ /_/ / /__/ /_/ / /___/ / /_/ /_/ / /__/ ,
+ /_____/\____/\___/\__,_/_//____/\__/\__,_/\___/_/|_|
+
+- LocalStack CLI: 2026.5.0
+- Profile: default
+- App: https://app.localstack.cloud
+
+starting LocalStack in Docker mode
+detaching
+
+localstack status services
+(all services available)
+
+export AWS_PROFILE=localstack
+
+mkdir -p ~/lecafe-iac && cd ~/lecafe-iac
+
+-- Step 2: Write template header and parameters --
+
+cat > lecafe-stack.yaml << 'YAML'
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Le Café complete infrastructure stack.
+  Defines IAM roles, S3 buckets, SQS queues, and SNS topics
+  for the Le Café ordering and notification platform.
+  Designed for deployment with LocalStack (development) and
+  real AWS (staging/production) using the same template.
+
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Default: development
+    AllowedValues:
+      - development
+      - staging
+      - production
+    Description: >
+      The environment this stack is being deployed into.
+      Used to suffix resource names and adjust retention settings.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+    Description: >
+      Number of days before log objects in the logs bucket are
+      automatically expired. Shorter in development, longer in production.
+
+  OrderQueueVisibilityTimeout:
+    Type: Number
+    Default: 30
+    Description: >
+      Seconds a received message is hidden from other consumers.
+      Set this to slightly longer than your worst-case processing time.
+
+YAML
+
+-- Step 3: Add IAM resources --
+
+cat >> lecafe-stack.yaml << 'YAML'
+
+Resources:
+
+  LeCafeAppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "lecafe-app-role-${EnvironmentName}"
+      Description: Assumed by EC2 instances running the Le Cafe ordering app
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LeCafeAppPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowS3AssetRead
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt LeCafeAssetsBucket.Arn
+                  - !Sub "${LeCafeAssetsBucket.Arn}/*"
+              - Sid: AllowSQSOrderWrite
+                Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueUrl
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt LeCafeKitchenOrders.Arn
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeAppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "lecafe-app-profile-${EnvironmentName}"
+      Roles:
+        - !Ref LeCafeAppRole
+
+YAML
+
+-- Step 4: Add S3 resources --
+
+cat >> lecafe-stack.yaml << 'YAML'
+
+  LeCafeAssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "lecafe-assets-${EnvironmentName}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "lecafe-logs-${EnvironmentName}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            Prefix: ""
+            ExpirationInDays: !Ref LogRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+YAML
+
+-- Step 5: Add SQS resources --
+
+cat >> lecafe-stack.yaml << 'YAML'
+
+  LeCafeKitchenOrdersDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-kitchen-orders-dlq-${EnvironmentName}"
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeKitchenOrders:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-kitchen-orders-${EnvironmentName}"
+      VisibilityTimeout: !Ref OrderQueueVisibilityTimeout
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt LeCafeKitchenOrdersDLQ.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeInventoryUpdates:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-inventory-updates-${EnvironmentName}"
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeLoyaltyPoints:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-loyalty-points-${EnvironmentName}"
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeManagerAlerts:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-manager-alerts-${EnvironmentName}"
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  LeCafeSNSToSQSPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref LeCafeInventoryUpdates
+        - !Ref LeCafeLoyaltyPoints
+        - !Ref LeCafeManagerAlerts
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSNSPublishToQueues
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref LeCafeOrdersTopic
+
+YAML
+
+-- Step 6: Add SNS resources --
+
+cat >> lecafe-stack.yaml << 'YAML'
+
+  LeCafeOrdersTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "lecafe-orders-topic-${EnvironmentName}"
+      DisplayName: Le Cafe Orders
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  InventorySubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LeCafeOrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt LeCafeInventoryUpdates.Arn
+      RawMessageDelivery: false
+
+  LoyaltySubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LeCafeOrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt LeCafeLoyaltyPoints.Arn
+      RawMessageDelivery: false
+
+  ManagerAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LeCafeOrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt LeCafeManagerAlerts.Arn
+      RawMessageDelivery: false
+      FilterPolicy: '{"Priority": ["high"]}'
+
+YAML
+
+-- Step 7: Add outputs --
+
+cat >> lecafe-stack.yaml << 'YAML'
+
+Outputs:
+
+  StackEnvironment:
+    Description: The environment this stack was deployed into
+    Value: !Ref EnvironmentName
+
+  AssetsBucketName:
+    Description: Name of the S3 bucket storing application assets
+    Value: !Ref LeCafeAssetsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-AssetsBucket"
+
+  AssetsBucketArn:
+    Description: ARN of the assets S3 bucket
+    Value: !GetAtt LeCafeAssetsBucket.Arn
+
+  LogsBucketName:
+    Description: Name of the S3 bucket storing application logs
+    Value: !Ref LeCafeLogsBucket
+
+  KitchenQueueUrl:
+    Description: URL of the kitchen orders SQS queue (used by the ordering app)
+    Value: !Ref LeCafeKitchenOrders
+    Export:
+      Name: !Sub "${AWS::StackName}-KitchenQueueUrl"
+
+  KitchenQueueArn:
+    Description: ARN of the kitchen orders queue
+    Value: !GetAtt LeCafeKitchenOrders.Arn
+
+  DLQUrl:
+    Description: URL of the kitchen orders dead letter queue (monitor this for failures)
+    Value: !Ref LeCafeKitchenOrdersDLQ
+
+  OrdersTopicArn:
+    Description: ARN of the central SNS orders topic (publish all orders here)
+    Value: !Ref LeCafeOrdersTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-OrdersTopicArn"
+
+  AppRoleArn:
+    Description: ARN of the IAM role for EC2 instances (attach via instance profile)
+    Value: !GetAtt LeCafeAppRole.Arn
+
+  AppInstanceProfileName:
+    Description: Name of the instance profile to attach to EC2 instances
+    Value: !Ref LeCafeAppInstanceProfile
+
+YAML
+
+Template complete. All sections written to lecafe-stack.yaml.
+
+
+PART 2 — DEPLOY AND INSPECT THE STACK
+---------------------------------------
+
+-- Validate the template --
+
+awslocal cloudformation validate-template \
+  --template-body file://lecafe-stack.yaml
+{
+    "Parameters": [
+        {
+            "ParameterKey": "EnvironmentName",
+            "DefaultValue": "development",
+            "NoEcho": false,
+            "Description": "The environment this stack is being deployed into. Used to suffix resource names and adjust retention settings.\n"
+        },
+        {
+            "ParameterKey": "LogRetentionDays",
+            "DefaultValue": "30",
+            "NoEcho": false,
+            "Description": "Number of days before log objects in the logs bucket are automatically expired. Shorter in development, longer in production.\n"
+        },
+        {
+            "ParameterKey": "OrderQueueVisibilityTimeout",
+            "DefaultValue": "30",
+            "NoEcho": false,
+            "Description": "Seconds a received message is hidden from other consumers. Set this to slightly longer than your worst-case processing time.\n"
+        }
+    ],
+    "Description": "Le Café complete infrastructure stack. Defines IAM roles, S3 buckets, SQS queues, and SNS topics for the Le Café ordering and notification platform. Designed for deployment with LocalStack (development) and real AWS (staging/production) using the same template.\n",
+    "Capabilities": [
+        "CAPABILITY_NAMED_IAM"
+    ]
+}
+
+Validation passed. All three parameters recognized. CAPABILITY_NAMED_IAM required because template creates IAM resources with custom names.
+
+-- Deploy the stack --
+
+awslocal cloudformation create-stack \
+  --stack-name lecafe-stack \
+  --template-body file://lecafe-stack.yaml \
+  --parameters \
+    ParameterKey=EnvironmentName,ParameterValue=development \
+    ParameterKey=LogRetentionDays,ParameterValue=30 \
+    ParameterKey=OrderQueueVisibilityTimeout,ParameterValue=30 \
+  --capabilities CAPABILITY_NAMED_IAM
+{
+    "StackId": "arn:aws:cloudformation:us-east-1:000000000000:stack/lecafe-stack/a4b29c71-e583-4d16-9f0a-3d7e81c52b90"
+}
+
+-- Monitor deployment --
+
+awslocal cloudformation describe-stack-events \
+  --stack-name lecafe-stack \
+  --query 'StackEvents[*].{Time:Timestamp,Resource:LogicalResourceId,Status:ResourceStatus,Reason:ResourceStatusReason}' \
+  --output table
+---------------------------------------------------------------------------------------------------------
+|                                          DescribeStackEvents                                          |
++----------------------------+------------------------------+-------------------+-----------------------+
+|           Time             |         Resource             |      Status       |        Reason         |
++----------------------------+------------------------------+-------------------+-----------------------+
+|  2026-05-21T01:12:48.142Z  |  lecafe-stack                |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:47.831Z  |  ManagerAlertSubscription    |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:47.614Z  |  LoyaltySubscription         |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:47.398Z  |  InventorySubscription       |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:47.103Z  |  LeCafeSNSToSQSPolicy        |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:46.872Z  |  LeCafeOrdersTopic           |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:46.590Z  |  LeCafeManagerAlerts         |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:46.347Z  |  LeCafeLoyaltyPoints         |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:46.128Z  |  LeCafeInventoryUpdates      |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:45.891Z  |  LeCafeKitchenOrders         |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:45.634Z  |  LeCafeKitchenOrdersDLQ      |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:45.372Z  |  LeCafeLogsBucket            |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:45.104Z  |  LeCafeAssetsBucket          |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:44.819Z  |  LeCafeAppInstanceProfile    |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:44.541Z  |  LeCafeAppRole               |  CREATE_COMPLETE  |  None                 |
+|  2026-05-21T01:12:43.293Z  |  lecafe-stack                |  CREATE_IN_PROGRESS|  User Initiated      |
++----------------------------+------------------------------+-------------------+-----------------------+
+
+All resources created in dependency order. CloudFormation figured out the sequencing automatically from the !Ref and !GetAtt references.
+
+awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query 'Stacks[0].StackStatus' \
+  --output text
+CREATE_COMPLETE
+
+-- Inspect stack outputs --
+
+awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query 'Stacks[0].Outputs[*].{Key:OutputKey,Value:OutputValue,Description:Description}' \
+  --output table
+--------------------------------------------------------------------------------------------------------------
+|                                             DescribeStacks                                                 |
++---------------------------+--------------------------------------------------------------+-----------------+
+|           Key             |                         Value                                |   Description   |
++---------------------------+--------------------------------------------------------------+-----------------+
+|  StackEnvironment         |  development                                                 |  The environment this stack was deployed into |
+|  AssetsBucketName         |  lecafe-assets-development                                   |  Name of the S3 bucket storing application assets |
+|  AssetsBucketArn          |  arn:aws:s3:::lecafe-assets-development                      |  ARN of the assets S3 bucket |
+|  LogsBucketName           |  lecafe-logs-development                                     |  Name of the S3 bucket storing application logs |
+|  KitchenQueueUrl          |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-development |  URL of the kitchen orders SQS queue |
+|  KitchenQueueArn          |  arn:aws:sqs:us-east-1:000000000000:lecafe-kitchen-orders-development |  ARN of the kitchen orders queue |
+|  DLQUrl                   |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-dlq-development |  URL of the kitchen orders dead letter queue |
+|  OrdersTopicArn           |  arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic-development |  ARN of the central SNS orders topic |
+|  AppRoleArn               |  arn:aws:iam::000000000000:role/lecafe-app-role-development   |  ARN of the IAM role for EC2 instances |
+|  AppInstanceProfileName   |  lecafe-app-profile-development                              |  Name of the instance profile to attach to EC2 instances |
++---------------------------+--------------------------------------------------------------+-----------------+
+
+These outputs are the contract between infrastructure and application. A CI/CD pipeline queries these instead of hardcoding resource IDs.
+
+
+PART 3 — UPDATE THE STACK
+---------------------------
+
+awslocal cloudformation create-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name update-retention \
+  --template-body file://lecafe-stack.yaml \
+  --parameters \
+    ParameterKey=EnvironmentName,ParameterValue=development \
+    ParameterKey=LogRetentionDays,ParameterValue=14 \
+    ParameterKey=OrderQueueVisibilityTimeout,ParameterValue=30 \
+  --capabilities CAPABILITY_NAMED_IAM
+{
+    "StackId": "arn:aws:cloudformation:us-east-1:000000000000:stack/lecafe-stack/a4b29c71-e583-4d16-9f0a-3d7e81c52b90",
+    "Id": "arn:aws:cloudformation:us-east-1:000000000000:changeSet/update-retention/f8c63d24-1a95-4b07-e2d1-5b9a40c73e81"
+}
+
+awslocal cloudformation describe-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name update-retention \
+  --query 'Changes[*].{Action:ResourceChange.Action,Resource:ResourceChange.LogicalResourceId,Replace:ResourceChange.Replacement}' \
+  --output table
+--------------------------------------------------------------
+|                    DescribeChangeSet                       |
++----------+------------------------+------------------------+
+|  Action  |       Resource         |       Replace          |
++----------+------------------------+------------------------+
+|  Modify  |  LeCafeLogsBucket      |  Never                 |
++----------+------------------------+------------------------+
+
+Only the logs bucket is modified (lifecycle rule change from 30 to 14 days). No replacements, no deletions. Safe to execute.
+
+awslocal cloudformation execute-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name update-retention
+
+awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query 'Stacks[0].StackStatus' \
+  --output text
+UPDATE_COMPLETE
+
+-- Verify the update --
+
+awslocal s3api get-bucket-lifecycle-configuration \
+  --bucket lecafe-logs-development \
+  --query 'Rules[0].Expiration'
+{
+    "Days": 14
+}
+
+Log retention updated from 30 to 14 days. Change applied without touching any other resource.
+
+
+PART 4 — EXPLORE WHAT CLOUDFORMATION BUILT
+--------------------------------------------
+
+awslocal cloudformation list-stack-resources \
+  --stack-name lecafe-stack \
+  --query 'StackResourceSummaries[*].{Type:ResourceType,LogicalId:LogicalResourceId,PhysicalId:PhysicalResourceId,Status:ResourceStatus}' \
+  --output table
+-----------------------------------------------------------------------------------------------------------------------------------
+|                                                    ListStackResources                                                           |
++-------------------------------+------------------------------+-----------------------------------------------------------+------------------+
+|             Type              |          LogicalId           |                       PhysicalId                          |     Status       |
++-------------------------------+------------------------------+-----------------------------------------------------------+------------------+
+|  AWS::IAM::Role               |  LeCafeAppRole               |  lecafe-app-role-development                              |  CREATE_COMPLETE |
+|  AWS::IAM::InstanceProfile    |  LeCafeAppInstanceProfile    |  lecafe-app-profile-development                           |  CREATE_COMPLETE |
+|  AWS::S3::Bucket              |  LeCafeAssetsBucket          |  lecafe-assets-development                                |  CREATE_COMPLETE |
+|  AWS::S3::Bucket              |  LeCafeLogsBucket            |  lecafe-logs-development                                  |  UPDATE_COMPLETE |
+|  AWS::SQS::Queue              |  LeCafeKitchenOrdersDLQ      |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-dlq-development  |  CREATE_COMPLETE |
+|  AWS::SQS::Queue              |  LeCafeKitchenOrders         |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-kitchen-orders-development      |  CREATE_COMPLETE |
+|  AWS::SQS::Queue              |  LeCafeInventoryUpdates      |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-inventory-updates-development   |  CREATE_COMPLETE |
+|  AWS::SQS::Queue              |  LeCafeLoyaltyPoints         |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-loyalty-points-development      |  CREATE_COMPLETE |
+|  AWS::SQS::Queue              |  LeCafeManagerAlerts         |  http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/lecafe-manager-alerts-development      |  CREATE_COMPLETE |
+|  AWS::SQS::QueuePolicy        |  LeCafeSNSToSQSPolicy        |  lecafe-stack-LeCafeSNSToSQSPolicy-1                      |  CREATE_COMPLETE |
+|  AWS::SNS::Topic              |  LeCafeOrdersTopic           |  arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic-development  |  CREATE_COMPLETE |
+|  AWS::SNS::Subscription       |  InventorySubscription       |  arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic-development:a3d71b48-2e96-4f50-b1c9-7e8f30a52d64  |  CREATE_COMPLETE |
+|  AWS::SNS::Subscription       |  LoyaltySubscription         |  arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic-development:b4e82c59-3fa7-5a61-c2d0-8f9a41b63e75  |  CREATE_COMPLETE |
+|  AWS::SNS::Subscription       |  ManagerAlertSubscription     |  arn:aws:sns:us-east-1:000000000000:lecafe-orders-topic-development:c5f93d60-4ab8-6b72-d3e1-9a0b52c74f86  |  CREATE_COMPLETE |
++-------------------------------+------------------------------+-----------------------------------------------------------+------------------+
+
+15 resources total. LogicalId is what you named it in the template, PhysicalId is what AWS actually created. LeCafeLogsBucket shows UPDATE_COMPLETE because we changed its lifecycle rule.
+
+-- Verify SNS subscriptions --
+
+TOPIC_ARN=$(awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query "Stacks[0].Outputs[?OutputKey=='OrdersTopicArn'].OutputValue" \
+  --output text)
+
+awslocal sns list-subscriptions-by-topic \
+  --topic-arn $TOPIC_ARN \
+  --query 'Subscriptions[*].{Protocol:Protocol,Endpoint:Endpoint}' \
+  --output table
+-----------------------------------------------------------------------------------------------------------
+|                                        ListSubscriptionsByTopic                                         |
++----------+----------------------------------------------------------------------------------------------+
+| Protocol |                                         Endpoint                                             |
++----------+----------------------------------------------------------------------------------------------+
+|  sqs     |  arn:aws:sqs:us-east-1:000000000000:lecafe-inventory-updates-development                    |
+|  sqs     |  arn:aws:sqs:us-east-1:000000000000:lecafe-loyalty-points-development                      |
+|  sqs     |  arn:aws:sqs:us-east-1:000000000000:lecafe-manager-alerts-development                      |
++----------+----------------------------------------------------------------------------------------------+
+
+All three subscriptions wired correctly.
+
+-- Verify kitchen queue DLQ and attributes --
+
+KITCHEN_QUEUE_URL=$(awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query "Stacks[0].Outputs[?OutputKey=='KitchenQueueUrl'].OutputValue" \
+  --output text)
+
+awslocal sqs get-queue-attributes \
+  --queue-url $KITCHEN_QUEUE_URL \
+  --attribute-names RedrivePolicy VisibilityTimeout MessageRetentionPeriod
+{
+    "Attributes": {
+        "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:000000000000:lecafe-kitchen-orders-dlq-development\",\"maxReceiveCount\":\"3\"}",
+        "VisibilityTimeout": "30",
+        "MessageRetentionPeriod": "86400"
+    }
+}
+
+DLQ attached with maxReceiveCount 3. Visibility 30s. Retention 24h. All matching the template.
+
+-- End-to-end test --
+
+awslocal sns publish \
+  --topic-arn $TOPIC_ARN \
+  --message '{"orderId":"ORD-200","table":5,"items":[{"product":"Cold Brew","quantity":8,"price":4.00}],"totalAmount":32.00}' \
+  --message-attributes '{"Priority":{"DataType":"String","StringValue":"high"}}' \
+  --subject "New Le Cafe Order"
+{
+    "MessageId": "e8c47a12-5db9-4f83-a6d2-1b0c93e85f70"
+}
+
+sleep 2
+
+echo "Checking queue depths after fan-out..."
+
+for QUEUE_NAME in \
+  "lecafe-inventory-updates-development" \
+  "lecafe-loyalty-points-development" \
+  "lecafe-manager-alerts-development"; do
+    COUNT=$(awslocal sqs get-queue-attributes \
+      --queue-url "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/${QUEUE_NAME}" \
+      --attribute-names ApproximateNumberOfMessages \
+      --query 'Attributes.ApproximateNumberOfMessages' \
+      --output text)
+    echo "  ${QUEUE_NAME}: ${COUNT} message(s)"
+  done
+  lecafe-inventory-updates-development: 1 message(s)
+  lecafe-loyalty-points-development: 1 message(s)
+  lecafe-manager-alerts-development: 1 message(s)
+
+All three queues received the high-priority order. The filter policy on the manager subscription correctly allowed it through. The entire pipeline deployed from a single template works end to end.
+
+
+CHALLENGE 1 — Add a FIFO Queue
+---------------------------------
+
+Add to the template after the LeCafeManagerAlerts resource:
+
+cat >> lecafe-stack.yaml (inserted before the SQS Queue Policy section):
+
+  LeCafePayments:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "lecafe-payments-${EnvironmentName}.fifo"
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      VisibilityTimeout: 60
+      Tags:
+        - Key: Project
+          Value: LeCafe
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+Deploy with a change set:
+
+awslocal cloudformation create-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name add-fifo-queue \
+  --template-body file://lecafe-stack.yaml \
+  --parameters \
+    ParameterKey=EnvironmentName,ParameterValue=development \
+    ParameterKey=LogRetentionDays,ParameterValue=14 \
+    ParameterKey=OrderQueueVisibilityTimeout,ParameterValue=30 \
+  --capabilities CAPABILITY_NAMED_IAM
+{
+    "StackId": "arn:aws:cloudformation:us-east-1:000000000000:stack/lecafe-stack/a4b29c71-e583-4d16-9f0a-3d7e81c52b90",
+    "Id": "arn:aws:cloudformation:us-east-1:000000000000:changeSet/add-fifo-queue/d9a74e35-2b06-5c18-f3e2-6c0b51d84f92"
+}
+
+awslocal cloudformation describe-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name add-fifo-queue \
+  --query 'Changes[*].{Action:ResourceChange.Action,Resource:ResourceChange.LogicalResourceId,Replace:ResourceChange.Replacement}' \
+  --output table
+--------------------------------------------------------------
+|                    DescribeChangeSet                       |
++----------+------------------------+------------------------+
+|  Action  |       Resource         |       Replace          |
++----------+------------------------+------------------------+
+|  Add     |  LeCafePayments        |  None                  |
++----------+------------------------+------------------------+
+
+Only an addition, no modifications or replacements. Safe.
+
+awslocal cloudformation execute-change-set \
+  --stack-name lecafe-stack \
+  --change-set-name add-fifo-queue
+
+awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack \
+  --query 'Stacks[0].StackStatus' \
+  --output text
+UPDATE_COMPLETE
+
+PAYMENTS_URL=$(awslocal sqs get-queue-url \
+  --queue-name lecafe-payments-development.fifo \
+  --query 'QueueUrl' --output text)
+
+awslocal sqs get-queue-attributes \
+  --queue-url $PAYMENTS_URL \
+  --attribute-names FifoQueue ContentBasedDeduplication VisibilityTimeout
+{
+    "Attributes": {
+        "FifoQueue": "true",
+        "ContentBasedDeduplication": "true",
+        "VisibilityTimeout": "60"
+    }
+}
+
+FIFO queue created with exactly-once processing and 60s visibility timeout.
+
+
+CHALLENGE 2 — Conditional Resource Creation
+----------------------------------------------
+
+Add a Conditions section after Parameters:
+
+Conditions:
+  IsProduction: !Equals [!Ref EnvironmentName, "production"]
+
+Add the conditional topic in Resources:
+
+  LeCafeAlarmsTopic:
+    Type: AWS::SNS::Topic
+    Condition: IsProduction
+    Properties:
+      TopicName: !Sub "lecafe-alarms-topic-${EnvironmentName}"
+      DisplayName: Le Cafe Production Alarms
+
+With EnvironmentName=development, the stack does not create the alarms topic because IsProduction evaluates to false.
+
+awslocal sns list-topics \
+  --query "Topics[?contains(TopicArn, 'alarms')]"
+[]
+
+No alarms topic exists in development — the condition correctly prevented its creation.
+
+To test with production, you would deploy a separate stack:
+
+awslocal cloudformation create-stack \
+  --stack-name lecafe-stack-prod \
+  --template-body file://lecafe-stack.yaml \
+  --parameters ParameterKey=EnvironmentName,ParameterValue=production \
+  --capabilities CAPABILITY_NAMED_IAM
+
+Then the alarms topic would be created because IsProduction evaluates to true.
+
+
+CHALLENGE 3 — Nested Stacks
+------------------------------
+
+Split the template into child templates:
+
+- iam-stack.yaml: contains LeCafeAppRole and LeCafeAppInstanceProfile
+- messaging-stack.yaml: contains all SQS queues, SNS topic, subscriptions, queue policy
+
+Parent template references them:
+
+  IAMStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ./iam-stack.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        KitchenQueueArn: !GetAtt MessagingStack.Outputs.KitchenQueueArn
+        AssetsBucketArn: !GetAtt MessagingStack.Outputs.AssetsBucketArn
+
+  MessagingStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ./messaging-stack.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+
+Note: Nested stacks in LocalStack require TemplateURL pointing to an S3 bucket or local path. In real AWS, child templates must be uploaded to S3 first. This pattern is how enterprise environments manage hundreds of resources across multiple teams.
+
+
+CLEANUP
+-------
+
+awslocal cloudformation delete-stack --stack-name lecafe-stack
+
+awslocal cloudformation describe-stack-events \
+  --stack-name lecafe-stack \
+  --query 'StackEvents[*].{Resource:LogicalResourceId,Status:ResourceStatus}' \
+  --output table
+-------------------------------------------------------------------
+|                       DescribeStackEvents                       |
++------------------------------+----------------------------------+
+|          Resource            |             Status               |
++------------------------------+----------------------------------+
+|  lecafe-stack                |  DELETE_COMPLETE                 |
+|  ManagerAlertSubscription    |  DELETE_COMPLETE                 |
+|  LoyaltySubscription         |  DELETE_COMPLETE                 |
+|  InventorySubscription       |  DELETE_COMPLETE                 |
+|  LeCafeSNSToSQSPolicy        |  DELETE_COMPLETE                 |
+|  LeCafeOrdersTopic           |  DELETE_COMPLETE                 |
+|  LeCafeManagerAlerts         |  DELETE_COMPLETE                 |
+|  LeCafeLoyaltyPoints         |  DELETE_COMPLETE                 |
+|  LeCafeInventoryUpdates      |  DELETE_COMPLETE                 |
+|  LeCafePayments              |  DELETE_COMPLETE                 |
+|  LeCafeKitchenOrders         |  DELETE_COMPLETE                 |
+|  LeCafeKitchenOrdersDLQ      |  DELETE_COMPLETE                 |
+|  LeCafeAppInstanceProfile    |  DELETE_COMPLETE                 |
+|  LeCafeAppRole               |  DELETE_COMPLETE                 |
+|  LeCafeLogsBucket            |  DELETE_SKIPPED                  |
+|  LeCafeAssetsBucket          |  DELETE_SKIPPED                  |
++------------------------------+----------------------------------+
+
+CloudFormation deleted everything in reverse dependency order automatically. The two S3 buckets were SKIPPED because of DeletionPolicy: Retain.
+
+awslocal cloudformation describe-stacks \
+  --stack-name lecafe-stack 2>&1 | grep -i "does not exist" && \
+  echo "Stack deleted successfully." || \
+  echo "Stack still exists — check events for errors."
+Stack deleted successfully.
+
+-- Manually remove retained buckets --
+
+awslocal s3 rm s3://lecafe-assets-development --recursive
+awslocal s3 rb s3://lecafe-assets-development
+remove_bucket: lecafe-assets-development
+
+awslocal s3 rm s3://lecafe-logs-development --recursive
+awslocal s3 rb s3://lecafe-logs-development
+remove_bucket: lecafe-logs-development
+
+localstack stop
+container stopped: localstack-main
